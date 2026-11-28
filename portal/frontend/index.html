@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KVM Virtual Machine Manager</title>
+  <link rel="icon" href="logo.png" type="image/png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="strip">
+    <a class="brand" href="#dashboard"><img class="logo" src="logo.png" alt=""><span>KVM Virtual Machine Manager</span></a>
+    <div class="strip-right">
+      <label class="region-pick"><span>Region</span><select id="region-select" aria-label="Region"></select></label>
+      <label class="region-pick"><span>Node</span><select id="node-select" aria-label="Node"></select></label>
+      <label class="region-pick" id="tenant-pick"><span>Tenant</span><select id="tenant-select" aria-label="Tenant"></select></label>
+      <div class="strip-user" id="account"></div>
+    </div>
+  </header>
+
+  <div class="shell">
+  <aside class="sidebar">
+    <nav>
+      <div class="nav-group"><a href="#dashboard" data-view="dashboard">Dashboard</a></div>
+      <div class="nav-group"><h4>Instances</h4>
+        <a href="#instances" data-view="instances">Instances</a>
+        <a href="#images" data-view="images" data-perm="instances.create">Images</a>
+        <a href="#scripts" data-view="scripts" data-perm="instances.create">Startup scripts</a>
+      </div>
+      <div class="nav-group"><h4>Network and security</h4>
+        <a href="#networks" data-view="networks" data-perm="instances.create">Networks and IP pools</a>
+        <a href="#groups" data-view="groups" data-perm="instances.modify">Firewall groups</a>
+        <a href="#keys" data-view="keys" data-perm="instances.create">Key pairs</a>
+      </div>
+      <div class="nav-group"><h4>Infrastructure</h4>
+        <a href="#nodes" data-view="nodes" data-perm="infra.manage">Nodes</a>
+        <a href="#storage" data-view="storage" data-perm="infra.manage">Storage</a>
+        <a href="#regions" data-view="regions" data-perm="infra.manage">Regions</a>
+      </div>
+      <div class="nav-group"><h4>Access</h4>
+        <a href="#tenants" data-view="tenants" data-perm="access.manage">Tenants</a>
+        <a href="#users" data-view="users" data-perm="access.manage">Users and access</a>
+        <a href="#roles" data-view="roles" data-perm="access.manage">Roles</a>
+      </div>
+      <div class="nav-group"><h4>Administration</h4>
+        <a href="#activity" data-view="activity" data-perm="access.manage">Activity log</a>
+        <a href="#security" data-view="security" data-perm="access.manage">Security check</a>
+        <a href="#portalkey" data-view="portalkey" data-perm="access.manage">Portal SSH key</a>
+        <a href="#branding" data-view="branding" data-perm="access.manage">Logo</a>
+      </div>
+    </nav>
+    <div class="sidebar-foot" id="summary"></div>
+  </aside>
+
+  <main>
+    <header class="topbar">
+      <h1 id="view-title">Instances</h1>
+      <div class="topbar-actions" id="view-actions"></div>
+    </header>
+    <section id="jobs"></section>
+    <section id="view"></section>
+  </main>
+  </div>
+
+  <div class="overlay" id="overlay" hidden></div>
+  <div class="auth" id="auth" hidden></div>
+  <div id="toasts"></div>
+  <script src="app.js"></script>
+</body>
+</html>

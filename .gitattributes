@@ -1,0 +1,4 @@
+# Scripts run on Linux nodes: keep Unix line endings whatever system checks the code out.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.png binary

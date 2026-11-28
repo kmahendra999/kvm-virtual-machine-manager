@@ -1,0 +1,31 @@
+# Only code belongs in this repository. Everything a running portal produces stays on its nodes.
+
+# Portal data (accounts, tenants, pools, keys, activity log, uploaded logo)
+.kvm-portal/
+*.json
+!package.json
+activity.log*
+security_report.json
+
+# Secrets and keys
+*.pem
+*.key
+id_*
+*.pub
+vm-secrets/
+demo-accounts*
+.env*
+
+# Disk images and installers
+*.iso
+*.qcow2
+*.img
+*.vhdx
+*.raw
+
+# Local tooling
+.claude/
+__pycache__/
+*.pyc
+*.log
+*.tmp
