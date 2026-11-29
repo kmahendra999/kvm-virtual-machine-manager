@@ -4,6 +4,33 @@ A web portal for running virtual machines on your own KVM servers, as a replacem
 It talks to plain libvirt on each server: no containers, no agents on the nodes, and every instance stays
 an ordinary KVM machine that `virsh` can manage when the portal is off.
 
+## Screenshots
+
+All screenshots show sample items created for the purpose.
+
+**Dashboard** — resources in the chosen region, node and tenant, tenant quota, node capacity.
+
+![Dashboard](docs/screenshots/02-dashboard.png)
+
+**Instances** — the list, and the details of one instance in tabs (details, users, security, networking, storage).
+
+![Instance details](docs/screenshots/03-instance-details.png)
+
+**Launch an instance** — image, size, users and key pairs, startup script, networks, firewall, storage.
+
+![Launch an instance](docs/screenshots/04-launch-instance.png)
+
+<details>
+<summary>More screens: sign-in, images, startup scripts, roles, activity log</summary>
+
+![Sign-in](docs/screenshots/01-sign-in.png)
+![Images](docs/screenshots/05-images.png)
+![Startup scripts](docs/screenshots/06-startup-scripts.png)
+![Roles](docs/screenshots/07-roles.png)
+![Activity log](docs/screenshots/08-activity-log.png)
+
+</details>
+
 ## What it does
 
 - **Instances:** launch Linux and Windows from a form (Ubuntu, AlmaLinux, CentOS Stream, Windows Server 2019/2022, Windows 11),
