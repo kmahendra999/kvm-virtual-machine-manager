@@ -1,7 +1,8 @@
 """KVM portal backend.
 
-Runs on a KVM node (the "controller"). Talks to libvirt on this node directly
-and to further nodes over qemu+ssh, provisions guests with provision-vm.sh and
+Runs on a KVM node (the "controller"), or in a container (PORTAL_REMOTE_ONLY=1).
+Talks to libvirt on this node directly (not in a container) and to further
+nodes over qemu+ssh, provisions guests with provision-vm.sh and
 proxies VNC consoles to the browser (noVNC) over a WebSocket.
 """
 import asyncio
@@ -39,6 +40,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("PORTAL_DATA", Path.home() / ".kvm-portal"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 NODES_FILE = DATA_DIR / "nodes.json"
+REMOTE_ONLY = os.environ.get("PORTAL_REMOTE_ONLY") == "1"
 PROVISION_SCRIPT = ROOT / "node" / "provision-vm.sh"
 NOVNC_DIR = Path("/usr/share/novnc")
 IMAGE_DIR = "/var/lib/libvirt/images"
@@ -95,6 +97,14 @@ sessions: dict = {}
 failures: dict = {}
 
 
+def write_synced(path: Path, text: str):
+    """Writes a file and waits until it is on disk, so a crash or power cut right after cannot leave it empty."""
+    with path.open("w") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
 def load_users() -> dict:
     return json.loads(USERS_FILE.read_text()) if USERS_FILE.exists() else {}
 
@@ -102,7 +112,7 @@ def load_users() -> dict:
 def save_users(users: dict):
     tmp = USERS_FILE.with_suffix(".tmp")
     tmp.touch(mode=0o600)
-    tmp.write_text(json.dumps(users, indent=2))
+    write_synced(tmp, json.dumps(users, indent=2))
     tmp.replace(USERS_FILE)
 
 
@@ -814,6 +824,8 @@ def delete_user(username: str, request: Request):
 def load_nodes() -> list:
     if NODES_FILE.exists():
         return json.loads(NODES_FILE.read_text())
+    if REMOTE_ONLY:                     # in a container there is no KVM on "this server": every node is added over SSH
+        return []
     nodes = [{"name": socket.gethostname(), "host": None, "user": None}]
     save_json(NODES_FILE, nodes)        # replaced in one step, so a reader never sees a half-written file
     return nodes
@@ -954,7 +966,7 @@ def load_json(path: Path, default):
 
 def save_json(path: Path, data):
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2))
+    write_synced(tmp, json.dumps(data, indent=2))
     tmp.replace(path)
 
 

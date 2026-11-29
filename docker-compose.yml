@@ -1,0 +1,20 @@
+# KVM Virtual Machine Manager in a container.
+#   docker compose up -d --build      start (or update after pulling new code)
+#   docker compose logs -f            watch the log
+#   docker compose down               stop; the data volume stays
+# The portal is then at http://<this machine>:8080 (set PORTAL_PORT to change the port).
+services:
+  portal:
+    build: .
+    image: kvm-virtual-machine-manager
+    container_name: kvm-portal
+    init: true                     # reaps the ssh helpers the portal starts
+    restart: unless-stopped        # comes back after a crash and after the machine restarts
+    stop_grace_period: 20s
+    ports:
+      - "${PORTAL_PORT:-8080}:8080"
+    volumes:
+      - kvm-portal-data:/data      # accounts, tenants, settings, activity log, SSH key: survives restarts and rebuilds
+
+volumes:
+  kvm-portal-data:

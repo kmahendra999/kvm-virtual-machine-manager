@@ -1,8 +1,8 @@
 # KVM Virtual Machine Manager
 
 A web portal for running virtual machines on your own KVM servers, as a replacement for virt-manager.
-It talks to plain libvirt on each server: no containers, no agents on the nodes, and every instance stays
-an ordinary KVM machine that `virsh` can manage when the portal is off.
+It talks to plain libvirt on each server: no agents on the nodes, and every instance stays an ordinary KVM machine
+that `virsh` can manage when the portal is off. The portal itself runs in a Docker container or as a service on a node.
 
 ## Screenshots
 
@@ -49,6 +49,7 @@ All screenshots show sample items created for the purpose.
 | `portal/backend/app.py` | The whole backend: FastAPI + libvirt |
 | `portal/frontend/` | The web page (plain JavaScript, no build step) |
 | `portal/deploy/install.sh` | Installs the portal as a systemd service on the controller node |
+| `Dockerfile`, `docker-compose.yml` | The portal as a container, with its data in a volume |
 | `scripts/node/provision-vm.sh` | Creates one instance on a node (cloud-init for Linux, unattended setup for Windows) |
 | `scripts/node/setup-vlans.sh` | Creates lab VLAN bridges on a node |
 | `scripts/New-KvmNode.ps1` | Creates a KVM node as a Hyper-V machine on a Windows PC (for a lab) |
@@ -62,6 +63,36 @@ All screenshots show sample items created for the purpose.
 
 ## Install
 
+There are two ways to run the portal. In both, the KVM nodes are ordinary servers and the instances are ordinary KVM machines;
+only the portal itself differs.
+
+### In a container (Linux, Windows, macOS)
+
+Needs Docker with Compose (Docker Engine on Linux, Docker Desktop on Windows and macOS), and a network path from that
+machine to the nodes' SSH port.
+
+```bash
+git clone https://github.com/kmahendra999/kvm-virtual-machine-manager.git
+cd kvm-virtual-machine-manager
+docker compose up -d --build
+```
+
+Then open `http://<that machine>:8080` and create the first account; it becomes the super administrator.
+The portal starts with no nodes: add each KVM node on the Nodes page with its address, user name and password.
+The portal installs its own SSH key on the node and uses the password only for that.
+
+| Task | Command |
+|---|---|
+| Update to new code | `git pull`, then `docker compose up -d --build` |
+| Watch the log | `docker compose logs -f` |
+| Stop (data stays) | `docker compose down` |
+| Another port | set `PORTAL_PORT`, for example `PORTAL_PORT=9090 docker compose up -d` |
+| Back up the data | `docker run --rm -v kvm-virtual-machine-manager_kvm-portal-data:/data -v "$PWD":/backup ubuntu:24.04 tar czf /backup/kvm-portal-data.tgz -C /data .` |
+
+The container restarts by itself after a crash and after the machine restarts.
+
+### As a service on a KVM node
+
 On the controller node, with this repository copied to `~/kvm-portal` (`backend`, `frontend`, `deploy`, and `node/provision-vm.sh`):
 
 ```bash
@@ -73,8 +104,16 @@ Further nodes are added from the Nodes page with their address, user name and pa
 
 ## Data
 
-The portal keeps its data (accounts, tenants, IP pools, keys, activity log) in `~/.kvm-portal/` on the controller node.
-None of it is part of this repository.
+None of the portal's data is part of this repository.
+
+- **Container:** everything is in the Docker volume `kvm-portal-data` (mounted at `/data`): accounts, tenants, IP pools, keys,
+  activity log, logo, the portal's SSH key and the nodes' host keys. The volume outlives restarts, crashes, rebuilds and
+  `docker compose down`. Only `docker compose down -v` or `docker volume rm` deletes it.
+- **Service on a node:** `~/.kvm-portal/` and `~/.ssh/` of the account that runs the portal.
+
+Each settings file is written to a temporary file, flushed to disk and then swapped in, so a crash in the middle of a
+change leaves the previous version intact. Instances, disks and images live on the nodes, not in the portal.
+People are signed out when the portal restarts, and an instance launch that was running at that moment has to be started again.
 
 ## Notes
 
