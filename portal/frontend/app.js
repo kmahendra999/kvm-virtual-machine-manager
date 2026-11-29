@@ -2210,6 +2210,17 @@ async function refreshPage(button) {
 }
 window.addEventListener('hashchange', route);
 
+// On a phone the menu is hidden at the left; the three-line button shows and hides it.
+function setMenu(open) {
+  document.body.classList.toggle('menu-open', open);
+  $('#menu-toggle').setAttribute('aria-expanded', String(open));
+}
+$('#menu-toggle').addEventListener('click', () => setMenu(!document.body.classList.contains('menu-open')));
+$('#menu-backdrop').addEventListener('click', () => setMenu(false));
+$('#sidebar').addEventListener('click', (event) => { if (event.target.closest('a')) setMenu(false); });
+document.addEventListener('keydown', (event) => { if (event.key === 'Escape') setMenu(false); });
+window.addEventListener('resize', () => { if (window.innerWidth > 900) setMenu(false); });
+
 boot();
 // Background refresh, kept light: nothing while the tab is hidden, every 15 seconds when idle, every 5 while something is being created or moved.
 setInterval(() => {

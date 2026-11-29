@@ -9,7 +9,12 @@
 </head>
 <body>
   <header class="strip">
-    <a class="brand" href="#dashboard"><img class="logo" src="logo.png" alt=""><span>KVM Virtual Machine Manager</span></a>
+    <div class="strip-left">
+      <button type="button" class="menu-toggle" id="menu-toggle" aria-label="Menu" aria-controls="sidebar" aria-expanded="false">
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M4 6.5h16M4 12h16M4 17.5h16"/></svg>
+      </button>
+      <a class="brand" href="#dashboard"><img class="logo" src="logo.png" alt=""><span>KVM Virtual Machine Manager</span></a>
+    </div>
     <div class="strip-right">
       <label class="region-pick"><span>Region</span><select id="region-select" aria-label="Region"></select></label>
       <label class="region-pick"><span>Node</span><select id="node-select" aria-label="Node"></select></label>
@@ -19,7 +24,8 @@
   </header>
 
   <div class="shell">
-  <aside class="sidebar">
+  <div class="menu-backdrop" id="menu-backdrop"></div>
+  <aside class="sidebar" id="sidebar">
     <nav>
       <div class="nav-group"><a href="#dashboard" data-view="dashboard">Dashboard</a></div>
       <div class="nav-group"><h4>Instances</h4>

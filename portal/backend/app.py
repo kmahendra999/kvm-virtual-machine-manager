@@ -1479,6 +1479,8 @@ def vm_action(node_name: str, vm_name: str, body: Action, request: Request):
     node, dom = lookup(node_name, vm_name)
     try:
         if body.action == "start":
+            if not dom.isActive():
+                check_capacity(node, dom.info()[3], dom.info()[1] // 1024, skip=vm_name)
             dom.create()
         elif body.action == "shutdown":
             dom.shutdown()
@@ -1861,6 +1863,25 @@ echo "Password of $U was reset."
     return {"ok": True, "result": guest_script(dom, family, script, stdin=f"{username}:{body.password}\n")}
 
 
+HOST_RESERVE_MB = 1024             # memory left to the node itself; instances never get it
+
+
+def check_capacity(node: dict, vcpus: int, memory_mb: int, skip: Optional[str] = None):
+    """Refuses an instance the node cannot carry. Memory is never promised twice: when instances together ask for
+    more than the node has, the node's kernel kills one of them, which looks like a crash."""
+    conn = connect(node)
+    _arch, total_mb, cpus = conn.getInfo()[:3]
+    if vcpus > cpus:
+        raise HTTPException(409, f"{node['name']} has {cpus} CPU cores, so an instance there can have at most {cpus} vCPUs.")
+    held = sum(d.info()[1] for d in conn.listAllDomains(libvirt.VIR_CONNECT_LIST_DOMAINS_ACTIVE) if d.name() != skip) // 1024
+    held += sum(int(j["reserve"]["memory_gb"] * 1024) for j in jobs.values()
+                if j["status"] == "running" and j["node"] == node["name"] and j["name"] != skip and j.get("reserve"))
+    room = max(total_mb - HOST_RESERVE_MB - held, 0)
+    if memory_mb > room:
+        raise HTTPException(409, f"Not enough memory on {node['name']}: it has {total_mb / 1024:.0f} GB, running instances hold {held / 1024:.1f} GB "
+                                 f"and 1 GB is kept for the node itself, so {room / 1024:.1f} GB is free. This instance needs {memory_mb / 1024:.1f} GB.")
+
+
 class SizeChange(BaseModel):
     vcpus: int
     memory_mb: int
@@ -1868,9 +1889,10 @@ class SizeChange(BaseModel):
 
 @app.put("/api/vms/{node_name}/{vm_name}/size")
 def change_size(node_name: str, vm_name: str, body: SizeChange):
-    _node, dom = lookup(node_name, vm_name)
+    node, dom = lookup(node_name, vm_name)
     if not (1 <= body.vcpus <= 64 and 512 <= body.memory_mb <= 262144):
         raise HTTPException(400, "CPU or memory size out of range.")
+    check_capacity(node, body.vcpus, body.memory_mb, skip=vm_name)
     config, kib = libvirt.VIR_DOMAIN_AFFECT_CONFIG, body.memory_mb * 1024
     _state, max_kb, _mem, vcpus, _cpu = dom.info()
     check_quota(vm_tenant(dom), {"vcpus": body.vcpus - vcpus, "memory_gb": (kib - max_kb) / 1024 ** 2})
@@ -2523,6 +2545,7 @@ def migrate(node_name: str, vm_name: str, body: Migration, request: Request):
         raise HTTPException(409, f"An instance named '{vm_name}' already exists on {target['name']}.")
     except libvirt.libvirtError:
         pass
+    check_capacity(target, dom.info()[3], dom.info()[1] // 1024)       # the target must have room: the instance is started there
     there = {net.name() for net in dst.listAllNetworks()}
     missing = sorted({s.get("network") for s in root.findall("devices/interface/source") if s.get("network")} - there)
     if missing:
@@ -2623,6 +2646,7 @@ def launch(body: VMCreate, request: Request):
     reserve = {"instances": 1, "vcpus": body.vcpus, "memory_gb": round(body.memory_mb / 1024, 1),
                "disk_gb": body.disk_gb + sum(body.data_disks)}
     check_quota(tenant, reserve)
+    check_capacity(node, body.vcpus, body.memory_mb)
     ssh_key = saved_key(user, body.key_name) if body.key_name else check_ssh_key(body.ssh_key)
     secrets_env, user_args = {}, []
     guests = ([body.extra_user] if body.extra_user is not None else []) + body.extra_users
