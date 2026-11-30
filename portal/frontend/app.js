@@ -807,7 +807,9 @@ function renderUsers() {
 }
 
 // "2026-11-29 10:15 by alice", for any item that remembers who created it and when.
-const made = (item) => (item && item.created ? `${esc(item.created)}${item.created_by ? `<br><span class="muted">by ${esc(item.created_by)}</span>` : ''}` : '<span class="muted">not recorded</span>');
+const made = (item) => (item && item.created ? `${esc(item.created)}${item.created_by ? `<br><span class="muted">by ${esc(item.created_by)}</span>` : ''}`
+  : item && item.adopted ? `<span class="muted">made outside the portal</span><br>taken over ${esc(item.adopted)}${item.adopted_by ? ` <span class="muted">by ${esc(item.adopted_by)}</span>` : ''}`
+  : '<span class="muted">not recorded</span>');
 
 // ------------------------------------------------------- administration ---
 async function loadBranding() {
@@ -1726,23 +1728,121 @@ function showUserForm(mode) {
   $(add ? '#u-name' : '#u-current').focus();
 }
 
+// Adding a node, in steps: 1 connect to the server, 2 see what is on it and name it, 3 choose tenants for its instances.
 async function showAddNode() {
-  let key = null;
-  try { key = (await api('/pubkey')).key; } catch (err) { /* optional */ }
-  openDrawer('Add node', `
-    <p class="muted">A node is a Linux server running KVM and libvirt. The portal manages it over SSH. Its GPUs are detected automatically.</p>
-    <label class="field"><span>Display name</span><input id="n-name" placeholder="kvm-node2" autocomplete="off"></label>
-    <label class="field"><span>Host name or IP address</span><input id="n-host" placeholder="192.168.250.12" autocomplete="off"></label>
-    <label class="field"><span>SSH user</span><input id="n-user" value="kvmadmin" autocomplete="off"><div class="hint">Must be in the "libvirt" group on that server.</div></label>
-    <label class="field"><span>Region</span><select id="n-region">${(state.regions || []).map((r) => `<option ${r.name === (state.region || 'default') ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select></label>
-    <label class="field"><span>Password of that user (optional)</span><input id="n-pass" type="password" autocomplete="new-password">
-      <div class="hint">Used once to sign in and install the portal's key on the node, then forgotten: the portal never stores it. Leave empty if you install the key yourself.</div></label>
-    <h3>Or install the key yourself</h3>
-    ${key ? `<p>Add this line to <code>~/.ssh/authorized_keys</code> of the SSH user on the new node, then add the node without a password:</p>
-      <textarea readonly rows="3" class="mono">${esc(key)}</textarea>`
-    : '<p class="error">The portal has no SSH key yet. Re-run the portal installer on the controller.</p>'}`,
-    '<span class="error" id="n-error"></span><button data-act="close">Cancel</button><button class="primary" data-act="submit-node">Add node</button>');
-  $('#n-name').focus();
+  store.nw = { step: 1, host: '', user: 'kvmadmin', pass: '', name: '', region: state.region || 'default', newRegion: '', tenant: state.tenant || 'default', newTenant: '', found: null, key: null, error: '', done: null };
+  try { store.nw.key = (await api('/pubkey')).key; } catch (err) { /* optional */ }
+  drawAddNode();
+}
+function nodeTable(title, rows, head, cells, empty) {
+  return `<h3>${title} <span class="muted">(${rows.length})</span></h3>${rows.length ? `<div class="table-wrap bordered"><table><thead><tr>${head.map((h) => `<th>${h}</th>`).join('')}</tr></thead>
+    <tbody>${rows.slice(0, 40).map((r) => `<tr>${cells(r).map((c) => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>${rows.length > 40 ? `<p class="hint">and ${rows.length - 40} more.</p>` : ''}`
+    : `<p class="muted">${empty}</p>`}`;
+}
+function drawAddNode() {
+  const nw = store.nw, f = nw.found;
+  const steps = ['Connect to the server', 'What is on it', 'Tenants for its instances'];
+  const head = nw.done ? '' : `<p class="muted" style="margin-top:0">Step ${nw.step} of 3: <strong>${steps[nw.step - 1]}</strong></p>`;
+  const error = `<span class="error" id="nw-error" role="alert">${esc(nw.error)}</span>`;
+  if (nw.done) {
+    const names = Object.keys(nw.done.assigned || {});
+    openDrawer('Node added', `<p><strong>${esc(nw.done.name)}</strong> is now managed by the portal, in region <strong>${esc(nw.done.region)}</strong>.</p>
+      ${names.length ? `<h3>Instances taken over <span class="muted">(${names.length})</span></h3><div class="table-wrap bordered"><table><thead><tr><th>Instance</th><th>Tenant</th></tr></thead>
+        <tbody>${names.map((n) => `<tr><td class="name">${esc(n)}</td><td>${esc(nw.done.assigned[n])}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">It had no instances to take over.</p>'}
+      ${(nw.done.not_assigned || []).length ? `<p class="error">Not assigned: ${esc(nw.done.not_assigned.join('; '))}</p>` : ''}
+      <p class="hint">Its instances are on the Instances page. Nothing on the server was changed: they keep running as before and can still be managed with virsh.</p>`,
+      '<a href="#instances" data-act="close">Open Instances</a><button class="primary" data-act="close">Done</button>');
+    return;
+  }
+  if (nw.step === 1) {
+    openDrawer('Add node', `${head}
+      <p class="muted">A node is a Linux server running KVM and libvirt. The portal manages it over SSH. Instances already on it are taken over, not changed.</p>
+      <label class="field"><span>Host name or IP address</span><input data-bind="nw.host" value="${esc(nw.host)}" placeholder="192.168.250.12" autocomplete="off" spellcheck="false"></label>
+      <label class="field"><span>User on that server</span><input data-bind="nw.user" value="${esc(nw.user)}" autocomplete="off" spellcheck="false"><div class="hint">Must be in the "libvirt" group and able to use sudo without a password.</div></label>
+      <label class="field"><span>Password of that user (optional)</span><input data-bind="nw.pass" type="password" autocomplete="new-password">
+        <div class="hint">Used once to sign in and authorise the portal's key on the server, then forgotten: the portal never stores it.</div></label>
+      <details><summary>Or authorise the key yourself (for servers that accept no passwords)</summary>
+        ${nw.key ? `<p>Add this line to <code>~/.ssh/authorized_keys</code> of that user on the server, then continue without a password:</p><textarea readonly rows="3" class="mono">${esc(nw.key)}</textarea>`
+        : '<p class="error">The portal has no SSH key yet.</p>'}</details>`,
+      `${error}<button data-act="close">Cancel</button><button class="primary" data-act="nw-inspect">Connect and look</button>`);
+    return;
+  }
+  const blocking = f.problems.filter((p) => p.level === 'error');
+  if (nw.step === 2) {
+    const regions = state.regions || [];
+    openDrawer('Add node', `${head}
+      <div class="panel box"><strong>${esc(f.hostname || f.host)}</strong> <span class="muted">${esc(f.host)}</span><br>
+        ${f.cpus ? `${f.cpus} CPU cores, ${f.memory_gb} GB of memory<br>` : ''}<span class="muted">${esc([f.os, f.hypervisor].filter(Boolean).join(' - '))}</span></div>
+      ${f.problems.map((p) => `<p class="${p.level === 'error' ? 'error' : 'hint'}"><strong>${p.level === 'error' ? 'Must be fixed first:' : 'Note:'}</strong> ${esc(p.text)}</p>`).join('')}
+      <div class="row"><label class="field"><span>Name of the node in the portal</span><input data-bind="nw.name" value="${esc(nw.name)}" placeholder="kvm-node3" maxlength="30" autocomplete="off" spellcheck="false">
+          <div class="hint">Lower-case letters, digits and dashes.</div></label>
+        <label class="field"><span>Region</span><select data-bind="nw.region">${regions.map((r) => `<option ${r.name === nw.region ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select></label></div>
+      <label class="field"><span>Or put it in a new region (optional)</span><input data-bind="nw.newRegion" value="${esc(nw.newRegion)}" placeholder="name of the new region" maxlength="30" autocomplete="off" spellcheck="false"></label>
+      ${nodeTable('Instances found', f.instances, ['Name', 'State', 'Size', 'System', 'Disks', 'Networks'],
+        (i) => [`<span class="name">${esc(i.name)}</span>`, `<span class="badge ${i.state === 'running' ? 'running' : ''}">${esc(i.state)}</span>`, `${i.vcpus} vCPU, ${gb(i.memory_mb)} GB`, esc(i.os),
+          `${i.disks} (${i.disk_gb} GB)<br><span class="muted mono">${esc(i.folder)}</span>`, esc(i.networks.join(', ') || 'none')], 'No instances on this server.')}
+      ${nodeTable('Networks found', f.networks, ['Name', 'Kind', 'Subnet', 'State'], (n) => [esc(n.name), esc(n.kind), `<span class="mono">${esc(n.subnet || n.bridge)}</span>`, n.active ? 'active' : 'inactive'], 'No libvirt networks.')}
+      ${nodeTable('Storage found', f.storage, ['Name', 'Folder', 'Free'], (s) => [esc(s.name), `<span class="mono">${esc(s.path)}</span>`, `${s.free_gb} of ${s.total_gb} GB`], 'No storage folders.')}
+      ${nodeTable('Image files and installer discs found', f.images, ['File', 'Kind', 'Size'], (i) => [`<span class="mono">${esc(i.path)}</span>`, esc(i.kind), `${i.size_gb} GB`], 'No image files that are not in use.')}
+      <p class="hint">Files in the storage folders that no instance uses. You can make them launchable later on the Images page.
+        If you stop here, the portal's key stays authorised on the server; remove it from <code>~/.ssh/authorized_keys</code> there if you do not add the node.</p>`,
+      `${error}<button data-act="nw-back">Back</button><button class="primary" data-act="${f.instances.length ? 'nw-next' : 'nw-add'}" ${blocking.length ? 'disabled' : ''}>${f.instances.length ? 'Next: tenants' : 'Add node'}</button>`);
+    return;
+  }
+  const tenants = (state.tenants || []).map((t) => t.name);
+  openDrawer('Add node', `${head}
+    <p class="muted">Every instance belongs to one tenant: it decides who may see and manage it, and whose quota it counts against. You can move an instance to another tenant later.</p>
+    <label class="field"><span>Put the instances found into tenant</span><select data-bind="nw.tenant">${tenants.map((t) => `<option ${t === nw.tenant ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>
+    ${can('access.manage') ? `<label class="field"><span>Or into a new tenant (optional)</span><input data-bind="nw.newTenant" value="${esc(nw.newTenant)}" placeholder="name of the new tenant" maxlength="30" autocomplete="off" spellcheck="false"></label>` : ''}
+    <h3>Different tenant for single instances <span class="muted">(optional)</span></h3>
+    <div class="table-wrap bordered"><table><thead><tr><th>Instance</th><th>State</th><th>Size</th><th>Tenant</th></tr></thead><tbody>
+      ${f.instances.map((i) => `<tr><td class="name">${esc(i.name)}</td><td>${esc(i.state)}</td><td>${i.vcpus} vCPU, ${gb(i.memory_mb)} GB</td>
+        <td><select data-nw-tenant="${esc(i.name)}" aria-label="Tenant of ${esc(i.name)}"><option value="">${i.tenant ? `keep: ${esc(i.tenant)}` : 'as chosen above'}</option>
+          ${tenants.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join('')}</select></td></tr>`).join('')}</tbody></table></div>
+    <p class="hint">Taking instances over is not refused by a tenant's quota, but they count towards it from then on.</p>`,
+    `${error}<button data-act="nw-back">Back</button><button class="primary" data-act="nw-add">Add node</button>`);
+}
+async function addNodeStep(act, button) {
+  const nw = store.nw;
+  syncInputs();
+  nw.error = '';
+  const per = {};
+  document.querySelectorAll('[data-nw-tenant]').forEach((s) => { if (s.value) per[s.dataset.nwTenant] = s.value; });
+  if (Object.keys(per).length || nw.step === 3) nw.per = per;
+  if (act === 'nw-back') { nw.step -= 1; drawAddNode(); return; }
+  button.disabled = true;
+  try {
+    if (act === 'nw-inspect') {
+      if (!nw.host.trim() || !nw.user.trim()) throw new Error('Give the address of the server and the user name.');
+      button.textContent = 'Connecting...';
+      nw.found = await api('/nodes/inspect', { method: 'POST', body: { host: nw.host.trim(), user: nw.user.trim(), password: nw.pass || null } });
+      nw.pass = '';                                    // not needed again: the key is authorised now
+      if (!nw.name) nw.name = nw.found.suggested_name || '';
+      nw.step = 2;
+    } else if (act === 'nw-next') {
+      if (!/^[a-z0-9][a-z0-9-]{0,29}$/.test(nw.name.trim())) throw new Error('Give the node a name: lower-case letters, digits and dashes.');
+      nw.step = 3;
+    } else if (act === 'nw-add') {
+      if (!/^[a-z0-9][a-z0-9-]{0,29}$/.test(nw.name.trim())) throw new Error('Give the node a name: lower-case letters, digits and dashes.');
+      let region = nw.region;
+      if (nw.newRegion.trim()) {
+        region = nw.newRegion.trim();
+        if (!(state.regions || []).some((r) => r.name === region)) await api('/regions', { method: 'POST', body: { name: region, description: '' } });
+      }
+      let tenant = nw.tenant;
+      if (nw.newTenant.trim() && nw.found.instances.length) {
+        tenant = nw.newTenant.trim();
+        if (!(state.tenants || []).some((t) => t.name === tenant)) await api('/tenants', { method: 'POST', body: { name: tenant, description: `Instances taken over with node ${nw.name.trim()}` } });
+      }
+      button.textContent = 'Adding...';
+      const made = await api('/nodes', { method: 'POST', body: { name: nw.name.trim(), host: nw.found.host, user: nw.found.user, region,
+        default_tenant: nw.found.instances.length ? tenant : null, tenants: nw.per || {} } });
+      nw.done = made;
+      toast(`Node ${made.name} added.`);
+      refresh();
+    }
+  } catch (err) { nw.error = err.message; }
+  drawAddNode();
 }
 
 // --------------------------------------------------------------- events ---
@@ -1837,13 +1937,7 @@ document.addEventListener('click', async (event) => {
       try { await api(fwPath(), { method: 'DELETE' }); store.fw.enabled = false; store.fw.rules = []; drawFirewall(); toast('Firewall turned off.'); refresh(); } catch (err) { toast(err.message, true); }
       break;
     case 'add-node': showAddNode(); break;
-    case 'submit-node':
-      el.disabled = true;
-      try {
-        await api('/nodes', { method: 'POST', body: { name: $('#n-name').value.trim(), host: $('#n-host').value.trim(), user: $('#n-user').value.trim(), region: $('#n-region').value, password: $('#n-pass').value || null } });
-        closeDrawer(); toast('Node added.'); refresh();
-      } catch (err) { $('#n-error').textContent = err.message; el.disabled = false; }
-      break;
+    case 'nw-inspect': case 'nw-back': case 'nw-next': case 'nw-add': await addNodeStep(act, el); break;
     case 'remove-node':
       if (!confirm(`Remove node "${name}" from the portal? Its instances keep running.`)) break;
       try { await api('/nodes/' + encodeURIComponent(name), { method: 'DELETE' }); refresh(); } catch (err) { toast(err.message, true); }

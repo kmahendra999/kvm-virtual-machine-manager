@@ -25,7 +25,7 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 from xml.sax.saxutils import escape as xml_escape
 
 import libvirt
@@ -192,6 +192,7 @@ ACTIVITY_RULES = [      # method, path pattern, what it is called; {names} come 
     ("POST", r"/api/vms/(?P<n>[^/]+)/(?P<v>[^/]+)/migrate", lambda g, b: ("Moved instance to another node", f"{g['v']} from {g['n']} to {b.get('target')}")),
     ("POST", r"/api/uploads(/file)?", lambda g, b: ("Added image", f"{b.get('name')} on {b.get('node')}")),
     ("DELETE", r"/api/images/(?P<n>[^/]+)/(?P<x>[^/]+)", lambda g, b: ("Deleted image", f"{g['x']} on {g['n']}")),
+    ("POST", r"/api/nodes/inspect", lambda g, b: ("Inspected a server before adding it", f"{b.get('user')}@{b.get('host')}")),
     ("POST", r"/api/nodes", lambda g, b: ("Added node", f"{b.get('name')} ({b.get('user')}@{b.get('host')})")),
     ("DELETE", r"/api/nodes/(?P<x>[^/]+)", lambda g, b: ("Removed node", g["x"])),
     ("PUT", r"/api/nodes/(?P<x>[^/]+)/region", lambda g, b: ("Moved node to region", f"{g['x']} to {b.get('region')}")),
@@ -1413,6 +1414,7 @@ def vm_info(node_name: str, dom) -> dict:
     noted = vm_meta(dom, root)
     return {"node": node_name, "folder": os.path.dirname(root_disk) if root_disk else None, "region": node_region(node_name), "tenant": vm_tenant(dom, root),
             "created": noted.get("created") or None, "created_by": noted.get("created_by") or None,
+            "adopted": noted.get("adopted") or None, "adopted_by": noted.get("adopted_by") or None,
             "name": dom.name(), "state": STATES.get(state, "unknown"),
             "vcpus": vcpus, "memory_mb": max_kb // 1024, "os": os_label,
             "family": "windows" if "microsoft" in os_id else "linux",
@@ -2926,6 +2928,8 @@ class NodeCreate(BaseModel):
     user: str = "kvmadmin"
     region: str = DEFAULT_REGION
     password: Optional[str] = None     # used once to install the portal's key on the node; never stored
+    default_tenant: Optional[str] = None           # tenant for the instances already on the node that have none noted
+    tenants: Dict[str, str] = {}                   # ... and for single instances: {instance name: tenant}
 
 
 def portal_key() -> Optional[Path]:
@@ -3006,9 +3010,156 @@ def add_node(body: NodeCreate):
     except libvirt.libvirtError as exc:
         raise HTTPException(502, "Could not connect. The portal's SSH key must be authorised for "
                                  f"{body.user}@{body.host} and libvirt must be running there. ({exc.get_error_message()})")
+    known_tenants = [t["name"] for t in load_tenants()]
+    wanted = {name: tenant for name, tenant in body.tenants.items() if tenant}
+    for tenant in set(wanted.values()) | ({body.default_tenant} if body.default_tenant else set()):
+        if tenant not in known_tenants:
+            raise HTTPException(400, f"Unknown tenant '{tenant}'.")
     nodes.append(node)
     save_json(NODES_FILE, nodes)        # replaced in one step, so a reader never sees a half-written file
-    return node
+    # The instances already on the node: note on each which tenant it belongs to (asked for in the add-node steps).
+    assigned, failed = {}, []
+    if wanted or body.default_tenant:
+        conn = connect(node)
+        for dom in conn.listAllDomains():
+            tenant = wanted.get(dom.name()) or (body.default_tenant if not vm_meta(dom).get("tenant") else None)
+            if tenant:
+                try:
+                    set_vm_meta(dom, tenant=tenant, adopted=time.strftime("%Y-%m-%d %H:%M"), adopted_by=acting_user.get() or "unknown")
+                    assigned[dom.name()] = tenant
+                except libvirt.libvirtError as exc:
+                    failed.append(f"{dom.name()}: {exc.get_error_message()}")
+    forget_seen()
+    return dict(node, assigned=assigned, not_assigned=failed)
+
+
+class NodeInspect(BaseModel):
+    host: str
+    user: str = "kvmadmin"
+    password: Optional[str] = None     # used once to install the portal's key on the node; never stored
+
+
+INSPECT_SCRIPT = r"""
+echo "hostname=$(hostname)"
+echo "os=$(. /etc/os-release 2>/dev/null; echo "$PRETTY_NAME")"
+id -nG | tr ' ' '\n' | grep -qx libvirt && echo libvirt_group=yes || echo libvirt_group=no
+sudo -n true 2>/dev/null && echo sudo=yes || echo sudo=no
+[ -e /dev/kvm ] && echo kvm=yes || echo kvm=no
+missing=""; for tool in virsh virt-install qemu-img cloud-localds genisoimage; do command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"; done
+echo "missing=$missing"
+"""
+
+
+@app.post("/api/nodes/inspect")
+def inspect_node(body: NodeInspect):
+    """Looks at a server before it is added: can the portal work with it, and what is already on it
+    (instances, networks, storage, image files). Nothing is saved, and nothing on the server is changed except that
+    the portal's key is authorised when a password is given."""
+    if not HOST_RE.match(body.host) or not HOST_RE.match(body.user):
+        raise HTTPException(400, "Give the server's address and the user name to sign in with.")
+    already = next((n["name"] for n in load_nodes() if n.get("host") == body.host), None)
+    if already:
+        raise HTTPException(409, f"This server is already in the portal as node '{already}'.")
+    node = {"name": f"inspect-{body.host}", "host": body.host, "user": body.user}
+    if body.password:
+        install_key_with_password(body.host, body.user, body.password)
+    try:
+        facts_run = node_run(node, ["bash", "-s"], timeout=30, input_text=INSPECT_SCRIPT)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(502, f"{body.host} did not answer in time.")
+    if facts_run.returncode != 0:
+        reason = (facts_run.stderr.strip().splitlines() or ["no reason given"])[-1][-200:]
+        if "Permission denied" in reason:
+            raise HTTPException(403, f"The portal's key is not accepted for {body.user}@{body.host}. Give that user's password, or add the portal's public key "
+                                     f"(Administration, Portal SSH key) to ~/.ssh/authorized_keys of {body.user} on the server.")
+        raise HTTPException(502, f"Could not reach {body.host}: {reason}")
+    facts = dict(line.split("=", 1) for line in facts_run.stdout.splitlines() if "=" in line)
+    problems = []
+    if facts.get("libvirt_group") != "yes":
+        problems.append({"level": "error", "text": f"The user {body.user} is not in the 'libvirt' group. On the server run: sudo usermod -aG libvirt {body.user}"})
+    if facts.get("sudo") != "yes":
+        problems.append({"level": "error", "text": f"The user {body.user} cannot use sudo without a password. The portal needs it to create disks, VLANs and storage."})
+    if facts.get("kvm") != "yes":
+        problems.append({"level": "warning", "text": "This server has no /dev/kvm: hardware virtualisation is off, so instances would be very slow or not start."})
+    missing = facts.get("missing", "").split()
+    if missing:
+        problems.append({"level": "warning", "text": "Not installed: " + ", ".join(missing) + ". Existing instances can be managed, but new ones cannot be launched "
+                                                     "until these are installed (on Ubuntu: sudo apt install virtinst cloud-image-utils genisoimage qemu-utils)."})
+    result = {"host": body.host, "user": body.user, "hostname": facts.get("hostname", ""), "os": facts.get("os", ""), "problems": problems,
+              "instances": [], "networks": [], "storage": [], "images": [], "tenants": [t["name"] for t in load_tenants()]}
+    suggested = re.sub(r"[^a-z0-9-]", "-", facts.get("hostname", "").lower()).strip("-")[:30]
+    taken = {n["name"] for n in load_nodes()}
+    result["suggested_name"] = suggested if NAME_RE.match(suggested or "") and suggested not in taken else ""
+    try:
+        conn = libvirt.open(node_uri(node))
+    except libvirt.libvirtError as exc:
+        problems.append({"level": "error", "text": "libvirt on this server did not accept the connection: " + exc.get_error_message()[:200]})
+        return result
+    try:
+        _arch, memory_mb, cpus = conn.getInfo()[:3]
+        result.update(cpus=cpus, memory_gb=round(memory_mb / 1024), hypervisor=f"QEMU/KVM, libvirt {_version(conn.getLibVersion())}")
+        attached = set()
+        for dom in conn.listAllDomains():
+            state, max_kb, _mem, vcpus, _cpu = dom.info()
+            root = ET.fromstring(dom.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE))
+            os_el = root.find(f"metadata/{OSINFO_NS}libosinfo/{OSINFO_NS}os")
+            os_id = os_el.get("id") if os_el is not None else ""
+            disks, size = [], 0.0
+            for disk in root.findall("devices/disk"):
+                source = disk.find("source")
+                path = source.get("file") if source is not None else None
+                if path:
+                    attached.add(path)
+                if path and disk.get("device") == "disk":
+                    disks.append(path)
+                    try:
+                        size += dom.blockInfo(disk.find("target").get("dev"))[0] / 1024 ** 3
+                    except libvirt.libvirtError:
+                        pass
+            nets = sorted({(s.get("network") or s.get("bridge") or "") for s in root.findall("devices/interface/source")} - {""})
+            noted = vm_meta(dom, root)
+            result["instances"].append({
+                "name": dom.name(), "state": STATES.get(state, "unknown"), "vcpus": vcpus, "memory_mb": max_kb // 1024,
+                "os": OS_LABELS.get(os_id) or (" ".join(os_id.rstrip("/").split("/")[-2:]) if os_id else "Unknown"),
+                "disks": len(disks), "disk_gb": round(size, 1), "folder": os.path.dirname(disks[0]) if disks else "", "networks": nets,
+                "tenant": noted.get("tenant") or "", "from_portal": bool(noted.get("created")),
+                "screen": "VNC" if root.find("devices/graphics[@type='vnc']") is not None else "other" if root.find("devices/graphics") is not None else "none"})
+        result["instances"].sort(key=lambda i: i["name"].lower())
+        for net in conn.listAllNetworks():
+            root = ET.fromstring(net.XMLDesc(0))
+            forward = root.find("forward")
+            ip = root.find("ip")
+            result["networks"].append({"name": net.name(), "active": bool(net.isActive()), "bridge": (root.find("bridge").get("name") if root.find("bridge") is not None else ""),
+                                       "kind": {"nat": "NAT (internet access)", "bridge": "bridge to the network", "route": "routed"}.get(forward.get("mode") if forward is not None else "", "isolated"),
+                                       "subnet": str(ipaddress.ip_interface(f"{ip.get('address')}/{ip.get('prefix') or ip.get('netmask') or 24}").network)
+                                       if ip is not None and ip.get("address") else ""})
+        folders = []
+        pools = dir_pools(conn)
+        for pool, path in pools:
+            if any(path != other and path.startswith(other.rstrip("/") + "/") for _p, other in pools):
+                continue                               # a folder inside another storage: libvirt lists it on its own, people think of it as one
+            try:
+                _st, capacity, _alloc, available = pool.info()
+            except libvirt.libvirtError:
+                capacity = available = 0
+            folders.append(path)
+            result["storage"].append({"name": pool.name(), "path": path, "active": bool(pool.isActive()),
+                                      "total_gb": round(capacity / 1024 ** 3), "free_gb": round(available / 1024 ** 3)})
+        if not any(net["name"] == "default" for net in result["networks"]):
+            problems.append({"level": "warning", "text": "This server has no libvirt network called 'default'. Choose one of its own networks when you launch an instance."})
+        if folders:
+            found = node_run(node, ["sudo", "-n", "find", *folders, "-maxdepth", "2", "-type", "f", "(", "-iname", "*.iso", "-o", "-iname", "*.qcow2", "-o", "-iname", "*.img",
+                                    "-o", "-iname", "*.raw", ")", "-printf", "%p\\t%s\\n"], timeout=60)
+            for line in sorted(set(found.stdout.splitlines())):
+                path, size_bytes = line.rsplit("\t", 1)
+                if path not in attached and not path.endswith((".part", ".moving")):
+                    result["images"].append({"path": path, "size_gb": round(int(size_bytes) / 1024 ** 3, 1),
+                                             "kind": "installer disc" if path.lower().endswith(".iso") else "disk image"})
+            result["images"].sort(key=lambda i: i["path"])
+            del result["images"][200:]
+    finally:
+        conn.close()
+    return result
 
 
 @app.delete("/api/nodes/{name}")
