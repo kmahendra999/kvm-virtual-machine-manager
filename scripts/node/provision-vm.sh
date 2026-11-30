@@ -25,6 +25,7 @@ set -euo pipefail
 NAME="" IMAGE="" VCPUS=2 MEM_MB=2048 DISK_GB=20 DATA="" SSH_KEY="" FILTER="" FROM_IMAGE=""
 SSH_PWAUTH=false
 ISO="" VM_DIR=""          # --iso: install by hand from this ISO; --disk-dir: storage folder for this VM's disks
+IMAGE_HOME=""             # --image-dir: where downloaded images (base/) and installer discs (iso/) are kept on this node
 XU_NAME=() XU_ADMIN=() XU_KEY=() XU_PASS=()      # additional users: --user starts one, --user-admin / --user-key apply to it
 NETS=() GPUS=()
 last_user() { [ ${#XU_NAME[@]} -gt 0 ] || { echo "$1 must come after --user." >&2; exit 1; }; echo $(( ${#XU_NAME[@]} - 1 )); }
@@ -43,7 +44,8 @@ while [ $# -gt 0 ]; do
         --from-image) FROM_IMAGE="$2"; shift 2 ;;
         --iso)     ISO="$2"; shift 2 ;;
         --disk-dir) VM_DIR="$2"; shift 2 ;;
-        --user)    XU_NAME+=("$2"); XU_ADMIN+=(no); XU_KEY+=(""); shift 2 ;;
+        --image-dir) IMAGE_HOME="$2"; shift 2 ;;
+        --user)XU_NAME+=("$2"); XU_ADMIN+=(no); XU_KEY+=(""); shift 2 ;;
         --user-key) i=$(last_user --user-key) || exit 1; XU_KEY[$i]="$2"; shift 2 ;;
         --user-admin) i=$(last_user --user-admin) || exit 1; XU_ADMIN[$i]=yes; shift ;;
         --ssh-password-login) SSH_PWAUTH=true; shift ;;
@@ -66,7 +68,8 @@ for i in "${!XU_NAME[@]}"; do
     XU_PASS+=("$pass")
 done
 
-IMG_DIR=/var/lib/libvirt/images
+STANDARD_DIR=/var/lib/libvirt/images
+IMG_DIR="${IMAGE_HOME:-$STANDARD_DIR}"
 MS="https://go.microsoft.com/fwlink"
 FIRMWARE=bios WIN_INDEX=2 WIN_ADMIN=Administrator
 case "$IMAGE" in
@@ -173,8 +176,8 @@ fetch() {   # fetch <url> <destination>   (downloads once, shared by all VMs)
 yaml_dq()    { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
 xml_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
 
-if ! virsh pool-info default >/dev/null 2>&1; then
-    virsh pool-define-as default dir --target "$IMG_DIR" >/dev/null
+if [ "$VM_DIR" = "$STANDARD_DIR" ] && ! virsh pool-info default >/dev/null 2>&1; then
+    virsh pool-define-as default dir --target "$STANDARD_DIR" >/dev/null
     virsh pool-autostart default >/dev/null
     virsh pool-start default >/dev/null
 fi

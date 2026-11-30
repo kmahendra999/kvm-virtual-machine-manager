@@ -2732,7 +2732,9 @@ def launch(body: VMCreate, request: Request):
             "--memory", str(body.memory_mb), "--disk", str(body.disk_gb)]
     if custom:
         args += ["--iso" if from_iso else "--from-image", custom["path"]]
-    if disk_dir != IMAGE_DIR:
+    if image_dir(node) != IMAGE_DIR:                   # the node keeps downloaded images and installers on another storage
+        args += ["--image-dir", image_dir(node)]
+    if disk_dir != image_dir(node):
         args += ["--disk-dir", disk_dir]
     if body.data_disks:
         args += ["--data", ",".join(str(size) for size in body.data_disks)]
@@ -2929,6 +2931,13 @@ def set_node_region(name: str, body: NodeRegion):
     return {"ok": True}
 
 
+class NodeStorage(BaseModel):
+    name: str
+    path: str                              # where the disk is mounted on the node, for example /storage/pool1
+    disk_path: Optional[str] = None        # folder for instance disks (default: <path>/vms)
+    image_path: Optional[str] = None       # folder for images and installer discs (default: <path>/images)
+
+
 class NodeCreate(BaseModel):
     name: str
     host: str
@@ -2937,6 +2946,65 @@ class NodeCreate(BaseModel):
     password: Optional[str] = None     # used once to install the portal's key on the node; never stored
     default_tenant: Optional[str] = None           # tenant for the instances already on the node that have none noted
     tenants: Dict[str, str] = {}                   # ... and for single instances: {instance name: tenant}
+    use_default: bool = True                       # use the standard folder /var/lib/libvirt/images as a storage
+    storages: List[NodeStorage] = []               # the node's own storage disks
+    default_storage: Optional[str] = None          # where new instances go when nothing else is chosen
+    image_storage: Optional[str] = None            # where downloaded images and installer discs are kept
+
+
+def setup_node_storage(node: dict, conn, body: NodeCreate):
+    """Sets up the storages chosen when a node is added, and notes on the node which one new instances use and which
+    one holds downloaded images. Everything is checked first; folders and storages are created only when all is right."""
+    known = {pool.name(): path for pool, path in dir_pools(conn)}
+    names = [s.name.strip() for s in body.storages]
+    if not body.use_default and not names:
+        raise HTTPException(400, "Choose at least one storage: the standard folder or one of the server's own disks.")
+    if len(set(names)) != len(names) or "default" in names:
+        raise HTTPException(400, "Give each storage its own name; 'default' is the name of the standard folder.")
+    plans = []
+    for spec, name in zip(body.storages, names):
+        base = spec.path.strip().rstrip("/")
+        disks = (spec.disk_path or "").strip().rstrip("/") or base + "/vms"
+        images = (spec.image_path or "").strip().rstrip("/") or base + "/images"
+        if not POOL_NAME_RE.match(name):
+            raise HTTPException(400, f"Storage name '{name}': letters, digits, '-', '_' or '.', at most 40 characters.")
+        for label, folder in (("path", base), ("folder for instance disks", disks), ("folder for images and installer discs", images)):
+            if not SAFE_PATH_RE.match(folder) or ".." in folder:
+                raise HTTPException(400, f"Storage {name}: the {label} must be an absolute folder such as /storage/pool1 (letters, digits, '-', '_', '.', '+').")
+        if disks == images:
+            raise HTTPException(400, f"Storage {name}: use two different folders for instance disks and for images.")
+        if node_run(node, ["sudo", "test", "-d", base]).returncode != 0:
+            raise HTTPException(400, f"Storage {name}: the folder {base} does not exist on the server. Mount the disk there first.")
+        if name in known and known[name] != disks:
+            raise HTTPException(409, f"The server already has a storage called '{name}' at {known[name]}. Choose another name.")
+        other = next((n for n, path in known.items() if path == disks and n != name), None)
+        if other:
+            raise HTTPException(409, f"{disks} is already the storage '{other}' on the server. Use that name, or another folder.")
+        plans.append((name, disks, images))
+    choices = (["default"] if body.use_default else []) + names
+    preferred, downloads = body.default_storage or choices[0], body.image_storage or choices[0]
+    if preferred not in choices or downloads not in choices:
+        raise HTTPException(400, "Choose one of the storages above for new instances and for downloaded images.")
+    for name, disks, images in plans:
+        made = node_run(node, ["sudo", "mkdir", "-p", disks, images])
+        if made.returncode != 0:
+            raise HTTPException(502, f"Storage {name}: could not create its folders: {made.stderr.strip()[-200:]}")
+        if name not in known:
+            pool = conn.storagePoolDefineXML(f"<pool type='dir'><name>{name}</name><target><path>{disks}</path></target></pool>", 0)
+            pool.setAutostart(1)
+            pool.create(0)
+    if body.use_default and "default" not in known:    # a fresh node: give it the standard storage
+        pool = conn.storagePoolDefineXML(f"<pool type='dir'><name>default</name><target><path>{IMAGE_DIR}</path></target></pool>", 0)
+        pool.setAutostart(1)
+        pool.create(0)
+    if not body.use_default:
+        node["use_default"] = False
+    if preferred != "default":
+        node["default_storage"] = preferred
+    if plans:
+        node["storage_images"] = {name: images for name, _disks, images in plans}
+    if downloads != "default":
+        node["image_dir"] = node["storage_images"][downloads]
 
 
 def portal_key() -> Optional[Path]:
@@ -3006,12 +3074,9 @@ def add_node(body: NodeCreate):
     try:
         first = libvirt.open(node_uri(node))
         try:
-            first.storagePoolLookupByName("default")
-        except libvirt.libvirtError:                   # a fresh node: give it the standard storage, so it can be chosen at launch
-            pool = first.storagePoolDefineXML(f"<pool type='dir'><name>default</name><target><path>{IMAGE_DIR}</path></target></pool>", 0)
-            pool.setAutostart(1)
-            pool.create(0)
-        first.close()
+            setup_node_storage(node, first, body)
+        finally:
+            first.close()
         # So that plain "virsh list" on the node shows the portal's instances, without extra options.
         node_run(node, ["sudo", "sh", "-c", "echo 'export LIBVIRT_DEFAULT_URI=qemu:///system' > /etc/profile.d/kvm-portal.sh"])
     except libvirt.libvirtError as exc:
@@ -3054,6 +3119,7 @@ sudo -n true 2>/dev/null && echo sudo=yes || echo sudo=no
 [ -e /dev/kvm ] && echo kvm=yes || echo kvm=no
 missing=""; for tool in virsh virt-install qemu-img cloud-localds genisoimage; do command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"; done
 echo "missing=$missing"
+df -PT -B1 -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk 'NR > 1 { print "fs=" $1 "|" $2 "|" $3 "|" $5 "|" $7 }'
 """
 
 
@@ -3080,7 +3146,16 @@ def inspect_node(body: NodeInspect):
             raise HTTPException(403, f"The portal's key is not accepted for {body.user}@{body.host}. Give that user's password, or add the portal's public key "
                                      f"(Administration, Portal SSH key) to ~/.ssh/authorized_keys of {body.user} on the server.")
         raise HTTPException(502, f"Could not reach {body.host}: {reason}")
-    facts = dict(line.split("=", 1) for line in facts_run.stdout.splitlines() if "=" in line)
+    facts = dict(line.split("=", 1) for line in facts_run.stdout.splitlines() if "=" in line and not line.startswith("fs="))
+    disks = []                                     # the mounted disks of the server, biggest first: candidates for storage
+    for line in facts_run.stdout.splitlines():
+        parts = line[3:].split("|") if line.startswith("fs=") else []
+        if len(parts) == 5 and parts[2].isdigit() and not parts[4].startswith(("/boot", "/snap", "/run", "/dev", "/sys", "/proc")):
+            disks.append({"device": parts[0], "type": parts[1], "mount": parts[4],
+                          "total_gb": round(int(parts[2]) / 1024 ** 3), "free_gb": round(int(parts[3]) / 1024 ** 3)})
+    disks.sort(key=lambda d: -d["total_gb"])
+    standard = max((d for d in disks if IMAGE_DIR == d["mount"] or IMAGE_DIR.startswith(d["mount"].rstrip("/") + "/")),
+                   key=lambda d: len(d["mount"]), default=None)
     problems = []
     if facts.get("libvirt_group") != "yes":
         problems.append({"level": "error", "text": f"The user {body.user} is not in the 'libvirt' group. On the server run: sudo usermod -aG libvirt {body.user}"})
@@ -3093,7 +3168,9 @@ def inspect_node(body: NodeInspect):
         problems.append({"level": "warning", "text": "Not installed: " + ", ".join(missing) + ". Existing instances can be managed, but new ones cannot be launched "
                                                      "until these are installed (on Ubuntu: sudo apt install virtinst cloud-image-utils genisoimage qemu-utils)."})
     result = {"host": body.host, "user": body.user, "hostname": facts.get("hostname", ""), "os": facts.get("os", ""), "problems": problems,
-              "instances": [], "networks": [], "storage": [], "images": [], "tenants": [t["name"] for t in load_tenants()]}
+              "instances": [], "networks": [], "storage": [], "images": [], "tenants": [t["name"] for t in load_tenants()],
+              "disks": disks, "standard_folder": {"path": IMAGE_DIR, "on": standard["mount"] if standard else "",
+                                                  "total_gb": standard["total_gb"] if standard else 0, "free_gb": standard["free_gb"] if standard else 0}}
     suggested = re.sub(r"[^a-z0-9-]", "-", facts.get("hostname", "").lower()).strip("-")[:30]
     taken = {n["name"] for n in load_nodes()}
     result["suggested_name"] = suggested if NAME_RE.match(suggested or "") and suggested not in taken else ""
@@ -3374,16 +3451,37 @@ def dir_pools(conn) -> list:
     return found
 
 
-def node_storage(node: dict, conn=None) -> list:
+def image_dir(node: Optional[dict]) -> str:
+    """Where a node keeps the images and installer discs the portal downloads (in base/ and iso/) and the images made
+    from instances (in custom/). The standard folder, unless another storage was chosen for it when the node was added."""
+    return (node or {}).get("image_dir") or IMAGE_DIR
+
+
+def custom_dir(node: Optional[dict]) -> str:
+    return image_dir(node) + "/custom"
+
+
+def uploads_dir(node: Optional[dict], storage: str, path: str) -> str:
+    """Where a storage keeps the images and installer discs people add to it."""
+    return ((node or {}).get("storage_images") or {}).get(storage) or path + "/uploads"
+
+
+def node_storage(node: Optional[dict], conn=None) -> list:
     """The storages of a node. Folders inside another storage (libvirt adds those by itself) are left out."""
     conn = conn or connect(node)
     pools = dir_pools(conn)
     paths = [path for _pool, path in pools]
+    settings = node or {}
+    preferred = settings.get("default_storage") or "default"
     out = []
     for pool, path in pools:
         if any(path != other and path.startswith(other + "/") for other in paths):
             continue
-        info = {"name": pool.name(), "path": path, "active": bool(pool.isActive()), "total_gb": 0, "free_gb": 0}
+        info = {"name": pool.name(), "path": path, "active": bool(pool.isActive()), "total_gb": 0, "free_gb": 0,
+                "images_path": uploads_dir(node, pool.name(), path), "default": pool.name() == preferred,
+                "holds_downloads": image_dir(node) in (path, uploads_dir(node, pool.name(), path)),
+                # the standard folder of a node that was told not to use it: still listed, not offered for new instances
+                "hidden": pool.name() == "default" and settings.get("use_default") is False}
         if info["active"]:
             try:
                 _state, capacity, _alloc, available = pool.info()
@@ -3395,7 +3493,8 @@ def node_storage(node: dict, conn=None) -> list:
 
 
 def storage_path(node: dict, name: Optional[str]) -> str:
-    if not name or name == "default":
+    name = name or node.get("default_storage") or "default"      # nothing chosen: the storage the node was set up to use
+    if name == "default":
         return IMAGE_DIR
     found = next((p for p in node_storage(node) if p["name"] == name), None)
     if found is None or not found["active"]:
@@ -3466,6 +3565,10 @@ def remove_storage(node_name: str, name: str):
     node = get_node(node_name)
     if name == "default":
         raise HTTPException(400, "The default storage cannot be removed.")
+    if name == node.get("default_storage"):
+        raise HTTPException(409, f"New instances on {node_name} go to this storage. It cannot be removed.")
+    if (node.get("storage_images") or {}).get(name) == node.get("image_dir") and node.get("image_dir"):
+        raise HTTPException(409, f"{node_name} keeps its downloaded images and installer discs in this storage. It cannot be removed.")
     path = storage_path(node, name)
     conn = connect(node)
     users = sorted({vm for file, vm in disk_owners(conn).items() if file.startswith(path + "/")})
@@ -3575,10 +3678,11 @@ def custom_images(node: dict, fresh: bool = False) -> list:
         storages = node_storage(node)
     except libvirt.libvirtError:
         storages = []
-    folders = [CUSTOM_DIR] + [s["path"] + "/uploads" for s in storages if s["active"]]
+    own = custom_dir(node)
+    folders = list(dict.fromkeys([own] + [s["images_path"] for s in storages if s["active"]]))
     result = node_run(node, ["sudo", "sh", "-c", "for f in " + " ".join(f"{shlex.quote(d)}/*.json" for d in folders)
                              + '; do [ -f "$f" ] && { echo "FILE $f"; cat "$f"; echo; }; done; true'])
-    images, folder = [], CUSTOM_DIR
+    images, folder = [], own
     for line in result.stdout.splitlines():
         if line.startswith("FILE "):
             folder = os.path.dirname(line[5:])
@@ -3589,13 +3693,14 @@ def custom_images(node: dict, fresh: bool = False) -> list:
         except (ValueError, KeyError, StopIteration):
             continue
         iso = meta.get("kind") == "iso"
-        storage = next((s["name"] for s in storages if folder == s["path"] + "/uploads"), "default")
+        storage = next((s["name"] for s in storages if folder == s["images_path"]),
+                       next((s["name"] for s in storages if s["holds_downloads"]), "default"))
         images.append({"id": f"custom:{meta['name']}", "os": "ISO installers" if iso else "My images", "version": meta["name"],
                        "label": meta["name"], "family": base["family"], "login": base["login"],
                        "min_memory_mb": base["min_memory_mb"], "min_disk_gb": meta["disk_gb"],
                        "note": (f"Installs {base['label']} by hand from the ISO: nothing is set up automatically; use the console"
                                 if iso else f"Custom image based on {base['label']}"),
-                       "custom": True, "kind": "iso" if iso else "disk", "uploaded": folder != CUSTOM_DIR, "storage": storage,
+                       "custom": True, "kind": "iso" if iso else "disk", "uploaded": folder != own, "storage": storage,
                        "base": meta["base"], "base_label": base["label"], "source": meta.get("source"),
                        "created": meta.get("created"), "created_by": meta.get("created_by"), "size_mb": meta.get("size_mb"), "external": bool(meta.get("path")),
                        "meta_file": f"{folder}/{meta['name']}.json",
@@ -3621,15 +3726,20 @@ def list_images(node: Optional[str] = None):
         return IMAGES
     target = get_node(node)
     sizes = {}
-    listing = node_run(target, ["sudo", "find", IMAGE_DIR + "/base", IMAGE_DIR + "/iso", "-maxdepth", "1", "-type", "f", "-printf", "%s\\t%p\\n"])
+    folder = image_dir(target)
+    listing = node_run(target, ["sudo", "find", folder + "/base", folder + "/iso", "-maxdepth", "1", "-type", "f", "-printf", "%s\\t%p\\n"])
     for line in listing.stdout.splitlines():
         size, _tab, path = line.partition("\t")
         if size.isdigit():
             sizes[path] = round(int(size) / 1024 ** 2)
+    try:
+        holder = next((s["name"] for s in node_storage(target) if s["holds_downloads"]), "default")
+    except libvirt.libvirtError:
+        holder = "default"
     builtin = []
     for image in IMAGES:
-        path = f"{IMAGE_DIR}/{BUILTIN_FILES[image['id']]}"
-        builtin.append(dict(image, path=path, downloaded=path in sizes, size_mb=sizes.get(path), storage="default"))
+        path = f"{folder}/{BUILTIN_FILES[image['id']]}"
+        builtin.append(dict(image, path=path, downloaded=path in sizes, size_mb=sizes.get(path), storage=holder))
     return builtin + custom_images(target)
 
 
@@ -3719,15 +3829,16 @@ def capture_image(job: dict, node: dict, vm_name: str, image_name: str):
         else:
             log("The instance is stopped: capturing its disk as it is.")
         log("Copying the disk into the image ...")
-        target = f"{CUSTOM_DIR}/{image_name}.qcow2"
-        copy = node_run(node, ["sudo", "sh", "-c", f"mkdir -p {CUSTOM_DIR} && qemu-img convert -O qcow2 "
+        made_in = custom_dir(node)
+        target = f"{made_in}/{image_name}.qcow2"
+        copy = node_run(node, ["sudo", "sh", "-c", f"mkdir -p {shlex.quote(made_in)} && qemu-img convert -O qcow2 "
                                f"{shlex.quote(source)} {target}.part && mv {target}.part {target} && "
                                f"qemu-img info --output=json {target}"], timeout=7200)
         if copy.returncode != 0:
             raise RuntimeError("Copying the disk failed: " + copy.stderr.strip()[-300:])
         disk_gb = -(-json.loads(copy.stdout)["virtual-size"] // 1024 ** 3)
         meta = {"name": image_name, "base": base, "disk_gb": disk_gb, "source": vm_name, **stamp(job.get("by"))}
-        node_run(node, ["sudo", "sh", "-c", f"cat > {CUSTOM_DIR}/{image_name}.json"], input_text=json.dumps(meta) + "\n")
+        node_run(node, ["sudo", "sh", "-c", f"cat > {shlex.quote(made_in)}/{image_name}.json"], input_text=json.dumps(meta) + "\n")
         _image_cache.pop(node["name"], None)
         log(f"Image '{image_name}' is ready.")
         job["status"] = "done"
@@ -3812,7 +3923,7 @@ def check_upload(node_name: str, spec: UploadSpec) -> tuple:
     base = next((i for i in BASES if i["id"] == spec.base), None)
     if base is None:
         raise HTTPException(400, "Unknown operating system.")
-    folder = storage_path(node, spec.storage) + "/uploads"
+    folder = uploads_dir(node, spec.storage or node.get("default_storage") or "default", storage_path(node, spec.storage))
     if any(i["label"] == spec.name for i in custom_images(node, fresh=True)):
         raise HTTPException(409, f"An image named '{spec.name}' already exists on {node_name}.")
     if any(j["name"] == spec.name and j["node"] == node_name and j["status"] == "running" for j in jobs.values()):

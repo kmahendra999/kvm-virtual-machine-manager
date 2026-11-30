@@ -150,6 +150,29 @@ function groupPicker(root, selected) {
     <span><strong>${esc(g.name)}</strong> <span class="muted">${esc(g.description)}</span></span></label></div>`).join('');
 }
 
+// What a firewall rule lets in, in words: used wherever a group's rules are shown for reading.
+function groupRulesTable(rules) {
+  if (!rules.length) return '<p class="muted">This group has no rules: it lets nothing in.</p>';
+  const ports = (r) => (r.protocol === 'icmp' ? 'ping' : !r.port_from ? 'all ports' : r.port_from === r.port_to ? String(r.port_from) : `${r.port_from}-${r.port_to}`);
+  return `<div class="table-wrap bordered"><table><thead><tr><th>Allows</th><th>Protocol</th><th>Port</th><th>From</th></tr></thead><tbody>
+    ${rules.map((r) => `<tr><td>${esc(r.description || r.protocol.toUpperCase())}</td><td>${esc(r.protocol.toUpperCase())}</td><td>${esc(ports(r))}</td>
+      <td class="mono">${r.source === '0.0.0.0/0' ? 'anywhere <span class="muted">(0.0.0.0/0)</span>' : esc(r.source)}</td></tr>`).join('')}</tbody></table></div>`;
+}
+// The launch form: firewall groups are picked from a list; each picked group shows its rules, and a new group can be made on the spot.
+function launchGroupPicker(form) {
+  const groups = state.groups || [];
+  form.groups = form.groups.filter((name) => groups.some((g) => g.name === name));
+  const rest = groups.filter((g) => !form.groups.includes(g.name));
+  return `<label class="field"><select data-grouppick aria-label="Firewall group">
+      <option value="">${form.groups.length ? 'Add another firewall group...' : groups.length ? 'Choose a firewall group...' : 'No firewall groups exist yet'}</option>
+      ${rest.map((g) => `<option value="${esc(g.name)}">${esc(g.name)}${g.description ? ' - ' + esc(g.description) : ''}</option>`).join('')}
+      ${can('network.manage') ? '<option value="__new__">Create a new firewall group...</option>' : ''}</select></label>
+    ${form.groups.map((name) => { const g = groups.find((x) => x.name === name); return `<div class="panel box" style="margin-bottom:10px">
+      <div class="box-head"><div><strong>${esc(g.name)}</strong> <span class="muted">${esc(g.description || '')}</span></div><button class="small" data-act="launch-group-remove" data-name="${esc(g.name)}">Remove</button></div>
+      ${groupRulesTable(g.rules || [])}</div>`; }).join('')}
+    ${!can('network.manage') && !groups.length ? '<p class="hint">An administrator creates firewall groups on the Firewall groups page.</p>' : ''}`;
+}
+
 // ---------------------------------------------------------------- sign in ---
 function showAuth(mode) {
   if (!$('#auth').hidden && $('#auth').dataset.mode === mode) return;
@@ -1181,7 +1204,9 @@ async function loadLaunchNets() {
   const form = store.form;
   try { state.networks[form.node] = await api('/networks?node=' + encodeURIComponent(form.node)); } catch (err) { state.networks[form.node] = state.networks[form.node] || []; }
   const pools = await loadStorage(form.node);
-  if (!pools.some((p) => p.name === form.storage && p.active)) form.storage = 'default';
+  // The storage this node was set up to use for new instances; otherwise the first usable one.
+  const usable = pools.filter((p) => p.active && !p.hidden);
+  form.storage = (usable.find((p) => p.default) || usable.find((p) => p.name === 'default') || usable[0] || { name: 'default' }).name;
   const nets = activeNets();
   const first = nets.find((n) => n.name === 'default') || nets[0];
   form.nics = first ? [newNic(first.name)] : [];
@@ -1329,10 +1354,10 @@ function drawLaunch() {
         <button class="small" data-act="add-nic">Add network interface</button>
         <h3>Firewall (security group)</h3>
         <div class="line-item"><label><input type="checkbox" data-bind="form.firewall" data-redraw ${form.firewall ? 'checked' : ''}> Protect this instance with a firewall</label></div>
-        ${form.firewall ? `<p class="hint">Firewall groups to apply</p>${groupPicker('form', form.groups)}
+        ${form.firewall ? `<p class="hint">Firewall groups to apply</p>${launchGroupPicker(form)}
           <p class="hint">Rules for this instance only</p><div id="f-rules">${rulesEditor('form', form.rules)}</div>` : '<p class="hint">Off: all inbound traffic reaches the instance.</p>'}`)}
 
-      ${section(iso ? 6 : 7, 'Configure storage', '', `<div class="row"><label class="field"><span>Storage</span><select data-bind="form.storage">${((state.storage || {})[form.node] || [{ name: 'default', path: '', free_gb: 0, active: true }]).filter((p) => p.active).map((p) => `<option value="${esc(p.name)}" ${p.name === form.storage ? 'selected' : ''}>${esc(p.name)}${p.path ? ` (${esc(p.path)}, ${p.free_gb} GB free)` : ''}</option>`).join('')}</select>
+      ${section(iso ? 6 : 7, 'Configure storage', '', `<div class="row"><label class="field"><span>Storage</span><select data-bind="form.storage">${((state.storage || {})[form.node] || [{ name: 'default', path: '', free_gb: 0, active: true }]).filter((p) => p.active && !p.hidden).map((p) => `<option value="${esc(p.name)}" ${p.name === form.storage ? 'selected' : ''}>${esc(p.name)}${p.path ? ` (${esc(p.path)}, ${p.free_gb} GB free)` : ''}</option>`).join('')}</select>
           <div class="hint">Where on ${esc(form.node)} the disks of this instance are kept.</div></label><div></div></div>
         <div class="line-item"><label>Root volume</label>
           <input type="number" min="5" max="2000" data-bind="form.disk" value="${form.disk}" aria-label="Root volume size in GB"><span class="muted">GB</span><span class="spacer"></span></div>
@@ -1730,7 +1755,8 @@ function showUserForm(mode) {
 
 // Adding a node, in steps: 1 connect to the server, 2 see what is on it and name it, 3 choose tenants for its instances.
 async function showAddNode() {
-  store.nw = { step: 1, host: '', user: 'kvmadmin', pass: '', name: '', region: state.region || 'default', newRegion: '', tenant: state.tenant || 'default', newTenant: '', found: null, key: null, error: '', done: null };
+  store.nw = { step: 1, host: '', user: 'kvmadmin', pass: '', name: '', region: state.region || 'default', newRegion: '', tenant: state.tenant || 'default', newTenant: '', found: null, key: null, error: '', done: null,
+    useDefault: true, disks: [], defStorage: 'default', imgStorage: 'default' };       // disks: the server's own storage disks, each { name, path, vms, images }
   try { store.nw.key = (await api('/pubkey')).key; } catch (err) { /* optional */ }
   drawAddNode();
 }
@@ -1741,8 +1767,9 @@ function nodeTable(title, rows, head, cells, empty) {
 }
 function drawAddNode() {
   const nw = store.nw, f = nw.found;
-  const steps = ['Connect to the server', 'What is on it', 'Tenants for its instances'];
-  const head = nw.done ? '' : `<p class="muted" style="margin-top:0">Step ${nw.step} of 3: <strong>${steps[nw.step - 1]}</strong></p>`;
+  const steps = ['Connect to the server', 'What is on it', 'Storage', 'Tenants for its instances'];
+  const last = f && f.instances.length ? 4 : 3;       // a server without instances has no tenants step
+  const head = nw.done ? '' : `<p class="muted" style="margin-top:0">Step ${nw.step} of ${nw.step === 1 ? 4 : last}: <strong>${steps[nw.step - 1]}</strong></p>`;
   const error = `<span class="error" id="nw-error" role="alert">${esc(nw.error)}</span>`;
   if (nw.done) {
     const names = Object.keys(nw.done.assigned || {});
@@ -1786,7 +1813,35 @@ function drawAddNode() {
       ${nodeTable('Image files and installer discs found', f.images, ['File', 'Kind', 'Size'], (i) => [`<span class="mono">${esc(i.path)}</span>`, esc(i.kind), `${i.size_gb} GB`], 'No image files that are not in use.')}
       <p class="hint">Files in the storage folders that no instance uses. You can make them launchable later on the Images page.
         If you stop here, the portal's key stays authorised on the server; remove it from <code>~/.ssh/authorized_keys</code> there if you do not add the node.</p>`,
-      `${error}<button data-act="nw-back">Back</button><button class="primary" data-act="${f.instances.length ? 'nw-next' : 'nw-add'}" ${blocking.length ? 'disabled' : ''}>${f.instances.length ? 'Next: tenants' : 'Add node'}</button>`);
+      `${error}<button data-act="nw-back">Back</button><button class="primary" data-act="nw-next" ${blocking.length ? 'disabled' : ''}>Next: storage</button>`);
+    return;
+  }
+  if (nw.step === 3) {
+    const std = f.standard_folder || { path: '/var/lib/libvirt/images', on: '', total_gb: 0, free_gb: 0 };
+    const used = new Set(nw.disks.map((d) => d.path));
+    const pick = (group, value, current, label) => `<label class="line-item" style="display:inline-flex;margin-right:14px"><input type="radio" name="${group}" value="${esc(value)}" ${current === value ? 'checked' : ''}> ${label}</label>`;
+    const roles = (value) => `<div>${pick('nw-def', value, nw.defStorage, 'New instances go here')}${pick('nw-img', value, nw.imgStorage, 'Downloaded images and installers go here')}</div>`;
+    openDrawer('Add node', `${head}
+      <p class="muted">Choose where this server keeps instance disks, and where it keeps images and installer discs. Use its big data disks for this, so the system disk does not fill up.</p>
+      ${nodeTable('Disks mounted on the server', f.disks || [], ['Mounted at', 'Size', 'Free', 'Type', ''],
+        (d) => [`<span class="mono">${esc(d.mount)}</span>`, `${d.total_gb} GB`, `${d.free_gb} GB`, esc(d.type),
+          d.mount === '/' || used.has(d.mount) ? '' : `<button class="small" data-act="nw-disk-add" data-id="${esc(d.mount)}">Use as storage</button>`], 'No mounted disks were found.')}
+      <h3>The standard folder</h3>
+      <div class="panel box"><label class="line-item"><input type="checkbox" data-bind="nw.useDefault" ${nw.useDefault ? 'checked' : ''}> Use the standard folder <span class="mono">${esc(std.path)}</span></label>
+        <p class="hint">It lies on the disk mounted at ${esc(std.on || '/')}: ${std.free_gb} of ${std.total_gb} GB free. Untick it when the server has its own storage disks and the system disk should stay free.</p>
+        ${roles('default')}</div>
+      <h3>The server's own storage disks <span class="muted">(${nw.disks.length})</span></h3>
+      ${nw.disks.map((d, i) => `<div class="panel box" style="margin-bottom:10px">
+        <div class="row"><label class="field"><span>Storage ${i + 1}: name</span><input data-bind="nw.disks.${i}.name" value="${esc(d.name)}" placeholder="pool1" maxlength="40" autocomplete="off" spellcheck="false"></label>
+          <label class="field"><span>Path of the disk on the server</span><input data-bind="nw.disks.${i}.path" value="${esc(d.path)}" placeholder="/storage/pool1" autocomplete="off" spellcheck="false"></label></div>
+        <div class="row"><label class="field"><span>Folder for instance disks</span><input data-bind="nw.disks.${i}.vms" value="${esc(d.vms)}" placeholder="${esc((d.path || '/storage/pool1') + '/vms')}" autocomplete="off" spellcheck="false"></label>
+          <label class="field"><span>Folder for images and installer discs (ISO)</span><input data-bind="nw.disks.${i}.images" value="${esc(d.images)}" placeholder="${esc((d.path || '/storage/pool1') + '/images')}" autocomplete="off" spellcheck="false"></label></div>
+        <p class="hint">Leave the two folders empty to use the ones shown in grey. They are created if they do not exist; the disk itself must already be mounted.</p>
+        ${roles(String(i))}
+        <div class="toolbar"><button class="small danger" data-act="nw-disk-remove" data-id="${i}">Remove this storage</button></div></div>`).join('') || '<p class="muted">None added. Add one for each data disk you want the portal to use.</p>'}
+      <div class="toolbar"><button data-act="nw-disk-add" data-id="">Add a storage</button></div>
+      <p class="hint">More storages can be added later on the Storage page. Instances already on the server keep their disks where they are.</p>`,
+      `${error}<button data-act="nw-back">Back</button><button class="primary" data-act="${f.instances.length ? 'nw-next' : 'nw-add'}">${f.instances.length ? 'Next: tenants' : 'Add node'}</button>`);
     return;
   }
   const tenants = (state.tenants || []).map((t) => t.name);
@@ -1808,8 +1863,37 @@ async function addNodeStep(act, button) {
   nw.error = '';
   const per = {};
   document.querySelectorAll('[data-nw-tenant]').forEach((s) => { if (s.value) per[s.dataset.nwTenant] = s.value; });
-  if (Object.keys(per).length || nw.step === 3) nw.per = per;
+  if (Object.keys(per).length || nw.step === 4) nw.per = per;
+  const chosen = (group, current) => { const el = document.querySelector(`input[name="${group}"]:checked`); return el ? el.value : current; };
+  if (nw.step === 3) { nw.defStorage = chosen('nw-def', nw.defStorage); nw.imgStorage = chosen('nw-img', nw.imgStorage); }
   if (act === 'nw-back') { nw.step -= 1; drawAddNode(); return; }
+  if (act === 'nw-disk-add') {
+    const mount = button.dataset.id || '';
+    const name = (mount.split('/').filter(Boolean).pop() || '').replace(/[^A-Za-z0-9_.-]/g, '-');
+    nw.disks.push({ name: nw.disks.some((d) => d.name === name) ? '' : name, path: mount, vms: '', images: '' });
+    if (!nw.useDefault && nw.disks.length === 1) { nw.defStorage = '0'; nw.imgStorage = '0'; }
+    drawAddNode(); return;
+  }
+  if (act === 'nw-disk-remove') {
+    const index = Number(button.dataset.id);
+    nw.disks.splice(index, 1);
+    const shift = (value) => (value === 'default' ? value : Number(value) === index ? 'default' : Number(value) > index ? String(Number(value) - 1) : value);
+    nw.defStorage = shift(nw.defStorage); nw.imgStorage = shift(nw.imgStorage);
+    drawAddNode(); return;
+  }
+  // The storage choices as the portal's interface wants them; throws with a plain reason when something is missing.
+  const storagePlan = () => {
+    const disks = nw.disks.map((d) => ({ name: d.name.trim(), path: d.path.trim().replace(/\/+$/, ''), disk_path: d.vms.trim() || null, image_path: d.images.trim() || null }));
+    if (!nw.useDefault && !disks.length) throw new Error('Choose at least one storage: the standard folder, or one of the server\'s own disks.');
+    disks.forEach((d, i) => {
+      if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/.test(d.name) || d.name === 'default') throw new Error(`Storage ${i + 1}: give it a name of letters, digits, dashes, underscores or dots (not "default").`);
+      if (!d.path.startsWith('/')) throw new Error(`Storage ${d.name}: give the path of the disk on the server, for example /storage/pool1.`);
+    });
+    if (new Set(disks.map((d) => d.name)).size !== disks.length) throw new Error('Give each storage its own name.');
+    const nameOf = (value) => (value === 'default' ? (nw.useDefault ? 'default' : null) : (disks[Number(value)] || {}).name || null);
+    const fallback = nw.useDefault ? 'default' : disks[0].name;
+    return { use_default: nw.useDefault, storages: disks, default_storage: nameOf(nw.defStorage) || fallback, image_storage: nameOf(nw.imgStorage) || fallback };
+  };
   button.disabled = true;
   try {
     if (act === 'nw-inspect') {
@@ -1821,8 +1905,10 @@ async function addNodeStep(act, button) {
       nw.step = 2;
     } else if (act === 'nw-next') {
       if (!/^[a-z0-9][a-z0-9-]{0,29}$/.test(nw.name.trim())) throw new Error('Give the node a name: lower-case letters, digits and dashes.');
-      nw.step = 3;
+      if (nw.step === 3) storagePlan();                // complain here, on the page where it can be fixed
+      nw.step += 1;
     } else if (act === 'nw-add') {
+      const storage = storagePlan();
       if (!/^[a-z0-9][a-z0-9-]{0,29}$/.test(nw.name.trim())) throw new Error('Give the node a name: lower-case letters, digits and dashes.');
       let region = nw.region;
       if (nw.newRegion.trim()) {
@@ -1836,7 +1922,7 @@ async function addNodeStep(act, button) {
       }
       button.textContent = 'Adding...';
       const made = await api('/nodes', { method: 'POST', body: { name: nw.name.trim(), host: nw.found.host, user: nw.found.user, region,
-        default_tenant: nw.found.instances.length ? tenant : null, tenants: nw.per || {} } });
+        default_tenant: nw.found.instances.length ? tenant : null, tenants: nw.per || {}, ...storage } });
       nw.done = made;
       toast(`Node ${made.name} added.`);
       refresh();
@@ -1953,7 +2039,7 @@ document.addEventListener('click', async (event) => {
       try { await api(fwPath(), { method: 'DELETE' }); store.fw.enabled = false; store.fw.rules = []; drawFirewall(); toast('Firewall turned off.'); refresh(); } catch (err) { toast(err.message, true); }
       break;
     case 'add-node': showAddNode(); break;
-    case 'nw-inspect': case 'nw-back': case 'nw-next': case 'nw-add': await addNodeStep(act, el); break;
+    case 'nw-inspect': case 'nw-back': case 'nw-next': case 'nw-add': case 'nw-disk-add': case 'nw-disk-remove': await addNodeStep(act, el); break;
     case 'remove-node':
       if (!confirm(`Remove node "${name}" from the portal? Its instances keep running.`)) break;
       try { await api('/nodes/' + encodeURIComponent(name), { method: 'DELETE' }); refresh(); } catch (err) { toast(err.message, true); }
@@ -1973,16 +2059,22 @@ document.addEventListener('click', async (event) => {
       if (!confirm(`Delete the IP pool of ${store.pool.network}? Instances keep their addresses, but the portal stops tracking them.`)) break;
       try { await api(`/pools/${encodeURIComponent(store.pool.region)}/${encodeURIComponent(store.pool.network)}`, { method: 'DELETE' }); toast('IP pool deleted.'); closeDrawer(); loadNetworks(); } catch (err) { toast(err.message, true); }
       break;
-    case 'group-open': await loadGroups(); showGroup(name); break;
+    case 'group-open': store.grpTarget = null; await loadGroups(); showGroup(name); break;
     case 'group-save': {
       syncInputs();
       const g = store.grp;
       try {
         await api('/firewall-groups/' + encodeURIComponent(g.name.trim()), { method: 'PUT', body: { description: g.description, rules: rulesToApi(g.rules) } });
-        toast('Firewall group saved.'); closeDrawer(); await loadGroups(); render();
+        toast('Firewall group saved.'); closeDrawer(); await loadGroups();
+        if (store.grpTarget === 'launch' && store.form && $('#launch-root')) {         // made from the launch form: select it there
+          if (!store.form.groups.includes(g.name.trim())) store.form.groups.push(g.name.trim());
+          store.grpTarget = null;
+          drawLaunch();
+        } else render();
       } catch (err) { $('#grp-error').textContent = err.message; }
       break;
     }
+    case 'launch-group-remove': syncInputs(); form.groups = form.groups.filter((g) => g !== name); drawLaunch(); break;
     case 'group-delete':
       if (!confirm(`Delete firewall group "${name}"?`)) break;
       try { await api('/firewall-groups/' + encodeURIComponent(name), { method: 'DELETE' }); toast('Firewall group deleted.'); await loadGroups(); render(); } catch (err) { toast(err.message, true); }
@@ -2171,6 +2263,15 @@ document.addEventListener('change', async (event) => {
   if (el.dataset.imgRedraw !== undefined) { syncInputs(); if (el.dataset.imgRedraw === 'node') { await loadStorage(store.img.node); store.img.storage = 'default'; } drawImageForm(); return; }
   if (el.dataset.netMode !== undefined) { syncInputs(); store.net.mode = el.value; drawNetworkForm(); return; }
   if (el.dataset.keyMode !== undefined) { syncInputs(); store.key.mode = el.value; drawKeyForm(); return; }
+  if (el.dataset.grouppick !== undefined && store.form) {                // a firewall group picked on the launch form
+    const picked = el.value;
+    el.value = '';
+    syncInputs();
+    if (picked === '__new__') { store.grpTarget = 'launch'; showGroup(''); return; }      // keep everything typed so far, then ask for the new group
+    if (picked && !store.form.groups.includes(picked)) store.form.groups.push(picked);
+    drawLaunch();
+    return;
+  }
   if (el.dataset.keypick !== undefined && el.value === '__new__') {      // keep everything typed so far, then ask for the new key
     el.value = '';
     syncInputs();
