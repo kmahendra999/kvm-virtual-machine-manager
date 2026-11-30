@@ -31,6 +31,15 @@ All screenshots show sample items created for the purpose.
 
 </details>
 
+## Demo video
+
+A 15-minute walk through the portal on a two-node lab: images, networks, nodes, storage, tenants, launching Linux and Windows
+instances, the console, and the instance details. No sound. The moments where passwords were typed are blurred.
+
+[![Demo video: click to watch](docs/video/demo-poster.jpg)](docs/video/demo.mp4)
+
+Click the picture to open the video ([docs/video/demo.mp4](docs/video/demo.mp4), 21 MB).
+
 ## What it does
 
 - **Instances:** launch Linux and Windows from a form (Ubuntu, AlmaLinux, CentOS Stream, Windows Server 2019/2022, Windows 11),
