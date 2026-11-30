@@ -1005,9 +1005,8 @@ def next_free(network: str, pool: dict, seen: dict) -> Optional[str]:
 def release_ips(node_name: str, vm_name: str, network: Optional[str] = None, keep: Optional[str] = None):
     with _data_lock:
         pools = load_json(POOLS_FILE, {})
-        only = pool_key(node_name, network) if network else None
-        for name, pool in pools.items():
-            if only in (None, name):
+        for name, pool in pools.items():      # the pool of any region: an instance moved between regions keeps its record in the old one
+            if network is None or name.split("/", 1)[-1] == network:
                 pool["allocations"] = {ip: a for ip, a in pool["allocations"].items()
                                        if ip == keep or not (a["vm"] == vm_name and a["node"] == node_name)}
         save_json(POOLS_FILE, pools)
@@ -1503,25 +1502,50 @@ def pool_for_dir(conn, folder: str):
     return next((pool for pool, path in dir_pools(conn) if path == folder and path in listed and pool.isActive()), None)
 
 
+def instance_files(conn, dom) -> list:
+    """The files that belong to this instance alone and go where it goes: its disks, whatever they are called (unless
+    read-only, shared, or also attached to another instance), and the discs made for it (named after it). Shared
+    installer discs and images stay. This also covers instances that were not made by the portal."""
+    name = dom.name()
+    used_elsewhere = set()
+    for other in conn.listAllDomains():
+        if other.name() != name:
+            try:
+                used_elsewhere |= {s.get("file") for s in ET.fromstring(other.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE)).findall("devices/disk/source")}
+            except libvirt.libvirtError:
+                pass
+    files = []
+    for disk in ET.fromstring(dom.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE)).findall("devices/disk"):
+        source = disk.find("source")
+        path = source.get("file") if source is not None else None
+        if not path or path in used_elsewhere:
+            continue
+        base = os.path.basename(path)
+        if disk.get("device") == "disk":
+            if disk.find("readonly") is None and disk.find("shareable") is None:
+                files.append(path)
+        elif base.startswith(name + ".") or base.startswith(name + "-"):
+            files.append(path)
+    return files
+
+
 def delete_vm(node: dict, dom):
     name = dom.name()
     conn = connect(node)
-    root = ET.fromstring(dom.XMLDesc(0))
-    paths = [s.get("file") for s in root.findall("devices/disk/source") if s.get("file")]
+    paths = instance_files(conn, dom)
     if dom.isActive():
         dom.destroy()
     dom.undefineFlags(libvirt.VIR_DOMAIN_UNDEFINE_MANAGED_SAVE | libvirt.VIR_DOMAIN_UNDEFINE_SNAPSHOTS_METADATA
                       | libvirt.VIR_DOMAIN_UNDEFINE_NVRAM)
     for path in paths:
-        base = os.path.basename(path)
-        # Only this VM's own files in the top folder of a storage; shared ISOs, images and base images stay.
         pool = pool_for_dir(conn, os.path.dirname(path))
-        if pool is not None and (base.startswith(name + ".") or base.startswith(name + "-")):
-            try:
-                pool.refresh(0)
-                conn.storageVolLookupByPath(path).delete(0)
-            except libvirt.libvirtError:
-                pass
+        try:
+            if pool is None:
+                raise libvirt.libvirtError("not in a storage of the portal")
+            pool.refresh(0)
+            conn.storageVolLookupByPath(path).delete(0)
+        except libvirt.libvirtError:                   # a folder the portal does not list as storage: remove the file directly
+            node_run(node, ["sudo", "rm", "-f", path])
     undefine_filter(conn, name)
     release_ips(node["name"], name)
     node_run(node, ["rm", "-f", f"vm-secrets/{name}.txt"])
@@ -2342,8 +2366,7 @@ def remove_setup_media(node: dict, dom, restart: bool) -> str:
                 except libvirt.libvirtError:
                     pass
         if restart:
-            dom.shutdown()
-            if wait_shutoff(dom, 300):
+            if stop_and_wait(dom, 300):
                 dom.create()
                 note = "The instance was restarted once, so the empty drives are gone."
             else:
@@ -2414,14 +2437,13 @@ def migrate_vm(job: dict, source: dict, target: dict, vm_name: str, target_dir: 
     log = job["log"].append
     made, temporary = [], []                    # files created on the target / on the source, for clean-up
     src, dst = connect(source), connect(target)
-    defined = False
+    defined, was_running = False, False
     try:
         dom = src.lookupByName(vm_name)
         was_running = bool(dom.isActive())
         if was_running:
             log("Shutting the instance down ...")
-            dom.shutdown()
-            if not wait_shutoff(dom, 300):
+            if not stop_and_wait(dom, 300):
                 raise RuntimeError("The instance did not shut down by itself. Stop it (or force it off) and try again.")
         root = ET.fromstring(dom.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE | libvirt.VIR_DOMAIN_XML_SECURE))
         log("Preparing the firewall on the target node ...")
@@ -2439,8 +2461,10 @@ def migrate_vm(job: dict, source: dict, target: dict, vm_name: str, target_dir: 
                 continue
             base = os.path.basename(path)
             own = base.startswith(vm_name + ".") or base.startswith(vm_name + "-")
-            if disk.get("device") == "cdrom" and not own:      # a shared installer or driver disc: leave the drive empty
-                disk.remove(source_el)
+            if disk.get("device") == "cdrom" and not own:      # a shared installer or driver disc: keep it if the target has the same file
+                if node_run(target, ["sudo", "test", "-e", path]).returncode != 0:
+                    log(f"The disc {base} is not on {target['name']}: its drive arrives empty.")
+                    disk.remove(source_el)
                 continue
             new_path = f"{target_dir}/{base}"
             if node_run(target, ["sudo", "test", "-e", new_path]).returncode == 0:
@@ -2482,12 +2506,10 @@ def migrate_vm(job: dict, source: dict, target: dict, vm_name: str, target_dir: 
         if secret.returncode == 0:
             node_run(target, ["sh", "-c", f"mkdir -p ~/vm-secrets && chmod 700 ~/vm-secrets && umask 077 && cat > ~/vm-secrets/{vm_name}.txt"], input_text=secret.stdout)
         log(f"Removing the instance from {source['name']} ...")
-        old_files = [s.get("file") for s in ET.fromstring(dom.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE)).findall("devices/disk/source") if s.get("file")]
+        old_files = instance_files(src, dom)               # what was copied: the originals go once the instance is registered on the target
         dom.undefineFlags(libvirt.VIR_DOMAIN_UNDEFINE_MANAGED_SAVE | libvirt.VIR_DOMAIN_UNDEFINE_SNAPSHOTS_METADATA | libvirt.VIR_DOMAIN_UNDEFINE_NVRAM)
         for path in old_files:
-            base = os.path.basename(path)
-            if base.startswith(vm_name + ".") or base.startswith(vm_name + "-"):
-                node_run(source, ["sudo", "rm", "-f", path])
+            node_run(source, ["sudo", "rm", "-f", path])
         undefine_filter(src, vm_name)
         node_run(source, ["rm", "-f", f"vm-secrets/{vm_name}.txt"])
         with _data_lock:                                   # addresses it holds from IP pools now belong to it on the new node
@@ -2508,7 +2530,15 @@ def migrate_vm(job: dict, source: dict, target: dict, vm_name: str, target_dir: 
         if not defined:
             for path in made:
                 node_run(target, ["sudo", "rm", "-f", path])
-            log(f"Nothing was changed: '{vm_name}' is still on {source['name']} (stopped, if it had been shut down for the move).")
+            restarted = False
+            try:                                           # it had been shut down for the move: bring it back up where it is
+                still = src.lookupByName(vm_name)
+                if was_running and not still.isActive():
+                    still.create()
+                    restarted = True
+            except libvirt.libvirtError:
+                pass
+            log(f"Nothing was changed: '{vm_name}' is still on {source['name']}" + (" and has been started again." if restarted else "."))
         else:
             log(f"'{vm_name}' is registered on {target['name']}, but cleaning up {source['name']} did not finish. Check both nodes.")
         for path in temporary:
@@ -2538,6 +2568,8 @@ def migrate(node_name: str, vm_name: str, body: Migration, request: Request):
     root = ET.fromstring(dom.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE))
     if root.find("devices/hostdev") is not None:
         raise HTTPException(409, "This instance has a GPU of this node attached. Detach it before moving the instance.")
+    if root.find("devices/disk/shareable") is not None:
+        raise HTTPException(409, "This instance has a disk that is shared with other instances. Detach the shared disk before moving the instance.")
     if root.find("devices/tpm") is not None:
         raise HTTPException(409, "Instances with a virtual TPM (Windows 11) cannot be moved yet: the TPM's contents would be lost.")
     try:
@@ -2930,10 +2962,13 @@ def install_key_with_password(host: str, user: str, password: str):
         raise HTTPException(500, "Signing in with a password needs the 'sshpass' package on the controller. Re-run the portal installer.")
     except subprocess.TimeoutExpired:
         raise HTTPException(502, f"{host} did not answer in time.")
-    if done.returncode == 5:
+    reason = (done.stderr.strip().splitlines() or ["no reason given"])[-1][-200:]
+    if done.returncode != 0 and "Permission denied" in reason and "password" not in reason.split("Permission denied")[-1]:
+        raise HTTPException(400, f"{host} does not accept sign-in with a password, only with keys. Add the portal's public key "
+                                 f"(Administration, Portal SSH key) to ~/.ssh/authorized_keys of {user} on that node, then add the node without a password.")
+    if done.returncode == 5 or (done.returncode != 0 and "Permission denied" in reason):
         raise HTTPException(403, f"Wrong user name or password for {user}@{host}.")
     if done.returncode != 0:
-        reason = (done.stderr.strip().splitlines() or ["no reason given"])[-1][-200:]
         raise HTTPException(502, f"Could not sign in to {user}@{host}: {reason}")
 
 
@@ -3453,8 +3488,39 @@ def wait_shutoff(dom, seconds: int) -> bool:
     return False
 
 
+def stop_and_wait(dom, seconds: int) -> bool:
+    """Asks the instance to shut down and waits for it. The request is repeated: an instance that is still
+    starting ignores the first one."""
+    deadline, asked = time.time() + seconds, 0.0
+    while time.time() < deadline:
+        if not dom.isActive():
+            return True
+        if time.time() - asked >= 15:
+            try:
+                dom.shutdown()
+            except libvirt.libvirtError:
+                pass
+            asked = time.time()
+        time.sleep(3)
+    return not dom.isActive()
+
+
+def wait_agent(dom, seconds: int) -> bool:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        try:
+            agent_call(dom, "guest-ping", {})
+            return True
+        except (HTTPException, libvirt.libvirtError):
+            time.sleep(5)
+    return False
+
+
 def capture_image(job: dict, node: dict, vm_name: str, image_name: str):
+    """Makes an image from an instance. A running instance is prepared for imaging (its identity is removed) and
+    then put back exactly as it was, from a snapshot taken first; a stopped one is copied as it is."""
     log = job["log"].append
+    snapshot, source, dom, was_running = None, None, None, False
     try:
         dom = connect(node).lookupByName(vm_name)
         root = ET.fromstring(dom.XMLDesc(0))
@@ -3464,7 +3530,23 @@ def capture_image(job: dict, node: dict, vm_name: str, image_name: str):
             raise RuntimeError("This instance's operating system is not one the portal can launch.")
         family = "windows" if base.startswith("windows") else "linux"
         source = root.find("devices/disk[@device='disk']/source").get("file")
-        if dom.isActive():
+        was_running = bool(dom.isActive())
+        if was_running:
+            facts = json.loads(node_run(node, ["sudo", "qemu-img", "info", "-U", "--output=json", source]).stdout or "{}")
+            if facts.get("format") != "qcow2":
+                raise RuntimeError("This instance's disk is not in qcow2 format, so it cannot be put back after being prepared for imaging. "
+                                   "Stop the instance first: a stopped instance is captured as it is.")
+            log("Stopping the instance to remember its present state ...")
+            if not stop_and_wait(dom, 300):
+                raise RuntimeError("The instance did not shut down by itself. Stop it and try again.")
+            name = f"portal-image-{uuid.uuid4().hex[:8]}"
+            made = node_run(node, ["sudo", "qemu-img", "snapshot", "-c", name, source], timeout=600)
+            if made.returncode != 0:
+                raise RuntimeError("Could not remember the instance's state: " + made.stderr.strip()[-200:])
+            snapshot = name
+            dom.create()
+            if not wait_agent(dom, 900 if family == "windows" else 300):
+                raise RuntimeError("The instance did not come back up (its guest agent does not answer).")
             log("Preparing the instance for imaging (removing its identity) ...")
             guest_script(dom, family, WINDOWS_GENERALIZE if family == "windows" else LINUX_GENERALIZE)
             log("Waiting for the instance to shut down" + (" (Windows Sysprep takes several minutes) ..." if family == "windows" else " ..."))
@@ -3489,7 +3571,7 @@ def capture_image(job: dict, node: dict, vm_name: str, image_name: str):
         meta = {"name": image_name, "base": base, "disk_gb": disk_gb, "source": vm_name, **stamp(job.get("by"))}
         node_run(node, ["sudo", "sh", "-c", f"cat > {CUSTOM_DIR}/{image_name}.json"], input_text=json.dumps(meta) + "\n")
         _image_cache.pop(node["name"], None)
-        log(f"Image '{image_name}' is ready. '{vm_name}' is now stopped; start it again if you still need it.")
+        log(f"Image '{image_name}' is ready.")
         job["status"] = "done"
     except HTTPException as exc:
         log(str(exc.detail))
@@ -3497,6 +3579,20 @@ def capture_image(job: dict, node: dict, vm_name: str, image_name: str):
     except Exception as exc:                                   # report any failure in the job
         log(str(exc))
         job["status"] = "failed"
+    if snapshot:                                               # put the instance back as it was, whatever happened above
+        try:
+            if dom.isActive():
+                dom.destroy()
+            back = node_run(node, ["sudo", "sh", "-c", f"qemu-img snapshot -a {snapshot} {shlex.quote(source)} && qemu-img snapshot -d {snapshot} {shlex.quote(source)}"], timeout=600)
+            if back.returncode != 0:
+                raise RuntimeError(back.stderr.strip()[-200:])
+            dom.create()
+            log(f"'{vm_name}' is running again, exactly as it was before.")
+        except Exception as exc:
+            log(f"'{vm_name}' could not be put back automatically ({exc}). Its saved state is the disk snapshot '{snapshot}'.")
+            job["status"] = "failed"
+    elif job["status"] == "done" and not was_running:
+        log(f"'{vm_name}' was stopped and is unchanged.")
     job["finished"] = time.time()
 
 

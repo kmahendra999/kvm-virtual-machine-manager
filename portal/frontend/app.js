@@ -1638,8 +1638,8 @@ function drawAction() {
         : 'Password: 8-64 characters, no spaces. If the user already exists, only the password and key are updated.'}</p>`, 'Save user'],
     image: () => [`Create image from ${esc(act.name)}`, `<div class="row">${field('Image name', 'image', act.image, 'placeholder="web-server-v1" maxlength="30"')}<span></span></div>
       <p class="hint">${act.running
-        ? `The instance is prepared for imaging and <strong>shut down</strong>: its machine identity is reset${act.family === 'windows' ? ' with Windows Sysprep, which takes several minutes' : ''}.
-           Installed software, files and users are kept in the image. You can start the instance again afterwards${act.family === 'windows' ? '; Windows will then run its first-boot setup again' : ''}.`
+        ? `The instance is <strong>restarted twice</strong> while the image is made${act.family === 'windows' ? ' (with Windows Sysprep, which takes several minutes)' : ''}, so it is unreachable for a few minutes.
+           Afterwards it runs again exactly as it was. Installed software, files and users are kept in the image; the image gets no machine identity of its own.`
         : 'The instance is stopped, so its disk is captured as it is.'}
         New instances launched from the image get their own name, addresses and passwords.</p>`, 'Create image'],
   };
