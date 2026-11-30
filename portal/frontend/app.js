@@ -1846,13 +1846,27 @@ async function addNodeStep(act, button) {
 }
 
 // --------------------------------------------------------------- events ---
-async function vmAction(node, name, action) {
-  if (action === 'delete' && !confirm(`Terminate "${name}" and delete all of its disks? This cannot be undone.`)) return;
+// Terminating asks first, and lets the disks stay on the node. For an instance the portal did not make, keeping is the suggestion.
+function showTerminate(node, name) {
+  const vm = (state.allVms || []).find((v) => v.node === node && v.name === name) || {};
+  const disks = (vm.disks || []).filter((d) => d.device === 'disk' && d.path);
+  const own = !!vm.created;
+  openDrawer(`Terminate ${name}`, `<p>The instance <strong>${esc(name)}</strong> on ${esc(node)} is removed. This cannot be undone.</p>
+    ${disks.length ? `<h3>Its disks <span class="muted">(${disks.length})</span></h3>
+      <div class="table-wrap bordered"><table><thead><tr><th>Disk</th><th>Size</th><th>File on the node</th></tr></thead><tbody>
+        ${disks.map((d) => `<tr><td>${esc(d.dev)}</td><td>${d.size_gb === null ? '-' : d.size_gb + ' GB'}</td><td class="mono">${esc(d.path)}</td></tr>`).join('')}</tbody></table></div>
+      <div class="line-item"><label><input type="checkbox" id="term-disks" ${own ? 'checked' : ''}> Delete these disks too</label></div>
+      <p class="hint">${own ? 'Untick to keep the disk files on the node: the data stays, and the files keep using space until you remove them yourself.'
+        : 'This instance was not made by the portal, so its disks are kept unless you tick this. Kept disks stay on the node as files.'}
+        Disks shared with another instance are never deleted.</p>` : '<p class="muted">It has no disks of its own.</p>'}`,
+    `<button data-act="close">Cancel</button><button class="primary danger" data-act="delete-confirm" data-node="${esc(node)}" data-name="${esc(name)}">Terminate</button>`);
+}
+async function vmAction(node, name, action, keepDisks = false) {
   if (action === 'poweroff' && !confirm(`Force "${name}" off? Unsaved data inside it may be lost.`)) return;
   try {
-    await api(`/vms/${encodeURIComponent(node)}/${encodeURIComponent(name)}/action`, { method: 'POST', body: { action } });
+    const out = await api(`/vms/${encodeURIComponent(node)}/${encodeURIComponent(name)}/action`, { method: 'POST', body: { action, keep_disks: keepDisks } });
     const done = { start: 'Starting', shutdown: 'Stopping', reboot: 'Rebooting', poweroff: 'Powered off', delete: 'Terminated' }[action];
-    toast(`${done} ${name}.`);
+    toast(action === 'delete' && (out.kept || []).length ? `Terminated ${name}. Kept on ${node}: ${out.kept.join(', ')}` : `${done} ${name}.`);
     if (action === 'delete' && state.sel && state.sel.name === name) { state.sel = null; store.act = null; store.fw = null; }
     refresh();
   } catch (err) { toast(err.message, true); }
@@ -1880,7 +1894,9 @@ document.addEventListener('click', async (event) => {
     case 'cancel-launch': store.form = null; location.hash = '#instances'; break;
     case 'detail': showDetail(node, name); break;
     case 'console': window.open(`console.html?node=${encodeURIComponent(node)}&name=${encodeURIComponent(name)}`, `console-${node}-${name}`, 'width=1060,height=800'); break;
-    case 'start': case 'shutdown': case 'reboot': case 'poweroff': case 'delete': vmAction(node, name, act); break;
+    case 'start': case 'shutdown': case 'reboot': case 'poweroff': vmAction(node, name, act); break;
+    case 'delete': showTerminate(node, name); break;
+    case 'delete-confirm': { const keep = $('#term-disks') ? !$('#term-disks').checked : false; closeDrawer(); vmAction(node, name, 'delete', keep); break; }
     case 'creds':
       try {
         const creds = await api(`/vms/${encodeURIComponent(node)}/${encodeURIComponent(name)}/credentials`);

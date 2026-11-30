@@ -6,7 +6,7 @@ FROM ubuntu:24.04
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       python3 python3-libvirt python3-fastapi python3-uvicorn python3-websockets \
-      novnc openssh-client sshpass ca-certificates \
+      novnc spice-html5 openssh-client sshpass ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
 # Everything the portal must keep lives under /data (its home): accounts and settings in

@@ -165,8 +165,10 @@ fetch() {   # fetch <url> <destination>   (downloads once, shared by all VMs)
     sudo test -f "$2" && return 0
     echo "Downloading $(basename "$2") (first use of this image on this node) ..."
     sudo mkdir -p "$(dirname "$2")"
-    sudo wget -nv -c -O "$2.part" "$1"
-    sudo mv "$2.part" "$2"
+    # One download per file at a time. A second launch of the same image, or a launch repeated after the portal was
+    # restarted, waits here for the download that is already running instead of writing the same file as well.
+    sudo flock "$2.lock" sh -c 'test -f "$2" || { wget -nv -c -O "$2.part" "$1" && mv "$2.part" "$2"; }' fetch "$1" "$2"
+    sudo test -f "$2"
 }
 yaml_dq()    { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
 xml_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }

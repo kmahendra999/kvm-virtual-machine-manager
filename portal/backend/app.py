@@ -43,6 +43,7 @@ NODES_FILE = DATA_DIR / "nodes.json"
 REMOTE_ONLY = os.environ.get("PORTAL_REMOTE_ONLY") == "1"
 PROVISION_SCRIPT = ROOT / "node" / "provision-vm.sh"
 NOVNC_DIR = Path("/usr/share/novnc")
+SPICE_DIR = Path("/usr/share/spice-html5")
 IMAGE_DIR = "/var/lib/libvirt/images"
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10"]
 
@@ -276,7 +277,7 @@ ROUTE_PERMS = [
     ("DELETE", r"/api/jobs/[^/]+", "instances.view"),
     ("POST", r"/api/vms", "instances.create"),
     ("POST", r"/api/vms/[^/]+/[^/]+/action", "instances.operate"),       # terminate is checked again in the handler
-    ("GET", r"/api/vms/[^/]+/[^/]+/credentials", "instances.operate"),
+    ("GET", r"/api/vms/[^/]+/[^/]+/(credentials|console-kind)", "instances.operate"),
     ("GET", r"/api/vms/[^/]+/[^/]+/firewall", "instances.view"),
     ("POST", r"/api/vms/[^/]+/[^/]+/image", "images.manage"),
     ("POST", r"/api/vms/[^/]+/[^/]+/migrate", "infra.manage"),
@@ -1419,7 +1420,7 @@ def vm_info(node_name: str, dom) -> dict:
             "vcpus": vcpus, "memory_mb": max_kb // 1024, "os": os_label,
             "family": "windows" if "microsoft" in os_id else "linux",
             "disks": disks, "nics": nics, "gpus": hostdev_addresses(root), "firewall": has_firewall(root, dom.name()),
-            "console": vnc is not None,
+            "console": vnc is not None or root.find("devices/graphics[@type='spice']") is not None,
             "autostart": bool(dom.autostart())}
 
 
@@ -1471,6 +1472,7 @@ def query_vms() -> list:
 
 class Action(BaseModel):
     action: str
+    keep_disks: bool = False           # with "delete": remove the instance but leave its disks on the node
 
 
 @app.post("/api/vms/{node_name}/{vm_name}/action")
@@ -1490,7 +1492,7 @@ def vm_action(node_name: str, vm_name: str, body: Action, request: Request):
         elif body.action == "poweroff":
             dom.destroy()
         elif body.action == "delete":
-            delete_vm(node, dom)
+            return {"ok": True, "kept": delete_vm(node, dom, keep_disks=body.keep_disks)}
         else:
             raise HTTPException(400, f"Unknown action '{body.action}'")
     except libvirt.libvirtError as exc:
@@ -1504,7 +1506,7 @@ def pool_for_dir(conn, folder: str):
     return next((pool for pool, path in dir_pools(conn) if path == folder and path in listed and pool.isActive()), None)
 
 
-def instance_files(conn, dom) -> list:
+def instance_files(conn, dom, disks: bool = True) -> list:
     """The files that belong to this instance alone and go where it goes: its disks, whatever they are called (unless
     read-only, shared, or also attached to another instance), and the discs made for it (named after it). Shared
     installer discs and images stay. This also covers instances that were not made by the portal."""
@@ -1524,17 +1526,21 @@ def instance_files(conn, dom) -> list:
             continue
         base = os.path.basename(path)
         if disk.get("device") == "disk":
-            if disk.find("readonly") is None and disk.find("shareable") is None:
+            if disks and disk.find("readonly") is None and disk.find("shareable") is None:
                 files.append(path)
         elif base.startswith(name + ".") or base.startswith(name + "-"):
             files.append(path)
     return files
 
 
-def delete_vm(node: dict, dom):
+def delete_vm(node: dict, dom, keep_disks: bool = False) -> list:
+    """Removes an instance. Its disks go with it unless they are to be kept; the small discs the portal made for its
+    first start (they hold its first password) always go. Returns the disk files that were left on the node."""
     name = dom.name()
     conn = connect(node)
-    paths = instance_files(conn, dom)
+    everything = instance_files(conn, dom)
+    paths = instance_files(conn, dom, disks=not keep_disks)
+    kept = [path for path in everything if path not in paths]
     if dom.isActive():
         dom.destroy()
     dom.undefineFlags(libvirt.VIR_DOMAIN_UNDEFINE_MANAGED_SAVE | libvirt.VIR_DOMAIN_UNDEFINE_SNAPSHOTS_METADATA
@@ -1551,6 +1557,7 @@ def delete_vm(node: dict, dom):
     undefine_filter(conn, name)
     release_ips(node["name"], name)
     node_run(node, ["rm", "-f", f"vm-secrets/{name}.txt"])
+    return kept
 
 
 @app.get("/api/vms/{node_name}/{vm_name}/credentials")
@@ -4246,13 +4253,32 @@ def rotate_ssh_key():
 
 
 # ---------------------------------------------------------------- console ---
-def vnc_port(node_name: str, vm_name: str) -> int:
+def console_screen(node_name: str, vm_name: str) -> dict:
+    """The screen of an instance that a browser can show: VNC (what the portal gives its own instances) or
+    SPICE (what virt-manager usually gives). {"kind", "port", "password"}; port is 0 while it is not running."""
     _node, dom = lookup(node_name, vm_name)
-    vnc = ET.fromstring(dom.XMLDesc(0)).find("devices/graphics[@type='vnc']")
-    port = int(vnc.get("port", "-1")) if vnc is not None else -1
+    root = ET.fromstring(dom.XMLDesc(libvirt.VIR_DOMAIN_XML_SECURE))
+    for kind in ("vnc", "spice"):
+        screen = root.find(f"devices/graphics[@type='{kind}']")
+        if screen is not None:
+            port = int(screen.get("port") or -1)
+            if kind == "spice" and port <= 0 and int(screen.get("tlsPort") or -1) > 0:
+                raise HTTPException(409, "This instance's SPICE screen accepts encrypted connections only, which the browser console cannot make.")
+            return {"kind": kind, "port": max(port, 0), "password": bool(screen.get("passwd"))}
+    raise HTTPException(409, "This instance has no screen (it was made without one).")
+
+
+def vnc_port(node_name: str, vm_name: str) -> int:
+    port = console_screen(node_name, vm_name)["port"]
     if port <= 0:
         raise HTTPException(409, "The VM is not running or has no console.")
     return port
+
+
+@app.get("/api/vms/{node_name}/{vm_name}/console-kind")
+def console_kind(node_name: str, vm_name: str):
+    screen = console_screen(node_name, vm_name)
+    return {"kind": screen["kind"], "running": screen["port"] > 0, "password": screen["password"]}
 
 
 @app.websocket("/api/console/{node_name}/{vm_name}")
@@ -4360,6 +4386,8 @@ def reset_logo():
     return {"ok": True}
 
 
+if SPICE_DIR.is_dir():
+    app.mount("/spice", StaticFiles(directory=str(SPICE_DIR)), name="spice")
 if NOVNC_DIR.is_dir():
     app.mount("/novnc", StaticFiles(directory=str(NOVNC_DIR)), name="novnc")
 app.mount("/", StaticFiles(directory=str(ROOT / "frontend"), html=True), name="frontend")

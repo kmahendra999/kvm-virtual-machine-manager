@@ -7,43 +7,98 @@
   <style>
     html, body { height: 100%; margin: 0; background: #000c17; color: #fff; font: 14px Gotham, "Gotham Book", Montserrat, Lato, "Segoe UI", Arial, sans-serif; }
     body { display: flex; flex-direction: column; }
-    header { display: flex; align-items: center; gap: 12px; padding: 8px 14px; background: #001529; }
+    header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 14px; background: #001529; }
     header strong { font-size: 15px; font-weight: 500; }
     #status { color: #b3bec8; margin-right: auto; }
+    #unlock { display: flex; gap: 8px; }
+    #unlock[hidden] { display: none; }
+    #unlock input { font: inherit; padding: 5px 10px; border-radius: 6px; border: 1px solid rgba(255, 255, 255, .35); background: #000c17; color: #fff; width: 190px; }
     button { font: inherit; font-weight: 600; padding: 5px 16px; border-radius: 999px; border: 1px solid rgba(255, 255, 255, .35); background: transparent; color: inherit; cursor: pointer; }
     button:hover { background: #019ff8; border-color: #019ff8; color: #001529; }
-    #screen { flex: 1; min-height: 0; }
+    body { overflow: hidden; }
+    #screen { flex: 1; min-height: 0; min-width: 0; }
+    #screen.spice { overflow: auto; }       /* a SPICE screen is shown at its real size; scroll when the window is smaller */
+    #screen.spice canvas { outline: none; display: block; margin: 0 auto; }
+    #spice-messages { display: none; }
   </style>
 </head>
 <body>
   <header>
     <strong id="title">Console</strong>
     <span id="status">Connecting...</span>
+    <form id="unlock" hidden><input id="screen-password" type="password" placeholder="Password of this screen" autocomplete="off" aria-label="Password of this screen"><button type="submit">Unlock</button></form>
     <button id="cad">Send Ctrl+Alt+Del</button>
     <button id="reconnect">Reconnect</button>
   </header>
   <div id="screen"></div>
+  <div id="spice-messages"></div>
   <script type="module">
-    import RFB from '/novnc/core/rfb.js';
-
+    // One console page for both kinds of screen: VNC (noVNC) and SPICE (spice-html5).
+    // The portal says which kind the instance has; the viewer for it is loaded only then.
     const params = new URLSearchParams(location.search);
     const node = params.get('node'), name = params.get('name');
     const status = document.getElementById('status');
+    const screen = document.getElementById('screen');
+    const unlock = document.getElementById('unlock'), passwordBox = document.getElementById('screen-password');
     document.getElementById('title').textContent = name + ' @ ' + node;
     document.title = name + ' - console';
+    const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+    const base = `/api/vms/${encodeURIComponent(node)}/${encodeURIComponent(name)}`;
+    const url = `${scheme}://${location.host}/api/console/${encodeURIComponent(node)}/${encodeURIComponent(name)}`;
+    const lost = 'Disconnected (is the instance running, and are you still signed in to the portal?)';
 
-    let rfb;
-    function connect() {
-      if (rfb) rfb.disconnect();
-      const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-      const url = `${scheme}://${location.host}/api/console/${encodeURIComponent(node)}/${encodeURIComponent(name)}`;
-      status.textContent = 'Connecting...';
-      rfb = new RFB(document.getElementById('screen'), url);
+    let viewer = null;      // { disconnect(), ctrlAltDel() }
+
+    async function connectVnc() {
+      const { default: RFB } = await import('/novnc/core/rfb.js');
+      const rfb = new RFB(screen, url);
       rfb.scaleViewport = true;
       rfb.addEventListener('connect', () => { status.textContent = 'Connected'; rfb.focus(); });
-      rfb.addEventListener('disconnect', () => { status.textContent = 'Disconnected (is the VM running, and are you still signed in to the portal?)'; });
+      rfb.addEventListener('disconnect', () => { status.textContent = lost; });
+      return { disconnect: () => rfb.disconnect(), ctrlAltDel: () => rfb.sendCtrlAltDel() };
     }
-    document.getElementById('cad').onclick = () => rfb && rfb.sendCtrlAltDel();
+
+    async function connectSpice(needsPassword) {
+      const spice = await import('/spice/src/main.js');
+      screen.classList.add('spice');
+      let conn = null;
+      const ask = (text) => { status.textContent = text; unlock.hidden = false; passwordBox.value = ''; passwordBox.focus(); };
+      const open = (password) => {
+        unlock.hidden = true;
+        status.textContent = 'Connecting...';
+        screen.innerHTML = '';
+        conn = new spice.SpiceMainConn({
+          uri: url, screen_id: 'screen', message_id: 'spice-messages', password,
+          onsuccess: () => { status.textContent = 'Connected'; },
+          onerror: (error) => {
+            try { conn.stop(); } catch (e) { /* already closed */ }
+            if (error && error.message === 'Permission denied.') ask('That password was not accepted. Try again:');
+            else status.textContent = lost;
+          },
+        });
+      };
+      unlock.onsubmit = (event) => { event.preventDefault(); open(passwordBox.value); };
+      if (needsPassword) ask('This screen is protected by a password:'); else open('');
+      return { disconnect: () => { unlock.hidden = true; try { conn && conn.stop(); } catch (e) { /* already closed */ } screen.innerHTML = ''; }, ctrlAltDel: () => conn && spice.sendCtrlAltDel(conn) };
+    }
+
+    async function connect() {
+      if (viewer) viewer.disconnect();
+      viewer = null;
+      status.textContent = 'Connecting...';
+      let kind;
+      try {
+        const res = await fetch(`/api${base.slice(4)}/console-kind`);
+        const data = await res.json();
+        if (!res.ok) { status.textContent = data.detail || 'The console cannot be opened.'; return; }
+        if (!data.running) { status.textContent = 'The instance is not running. Start it, then press Reconnect.'; return; }
+        kind = data;
+      } catch (err) { status.textContent = 'The portal cannot be reached.'; return; }
+      try {
+        viewer = kind.kind === 'spice' ? await connectSpice(kind.password) : await connectVnc();
+      } catch (err) { status.textContent = 'The viewer for this kind of screen could not be loaded.'; }
+    }
+    document.getElementById('cad').onclick = () => viewer && viewer.ctrlAltDel();
     document.getElementById('reconnect').onclick = connect;
     connect();
   </script>

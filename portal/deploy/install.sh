@@ -7,7 +7,7 @@ APP="$HOME/kvm-portal"
 PORT="${PORTAL_PORT:-8080}"
 
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    python3-libvirt python3-fastapi python3-uvicorn python3-websockets novnc sshpass >/dev/null
+    python3-libvirt python3-fastapi python3-uvicorn python3-websockets novnc spice-html5 sshpass >/dev/null
 
 # Key the portal uses to reach additional nodes over SSH.
 if [ ! -f "$HOME/.ssh/id_ed25519" ]; then
