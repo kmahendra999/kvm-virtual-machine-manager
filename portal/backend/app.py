@@ -248,7 +248,7 @@ PERMISSIONS = {
     "instances.delete": "Terminate instances",
     "images.manage": "Create and delete custom images",
     "network.manage": "Manage IP pools and firewall groups",
-    "infra.manage": "Manage nodes and regions",
+    "infra.manage": "Manage nodes, regions and Active Directory domains",
     "access.manage": "Manage users, tenants and who can reach what",
 }
 ROLES = {
@@ -266,7 +266,8 @@ ROLES = {
                    "permissions": list(PERMISSIONS)},
 }
 ROUTE_PERMS = [
-    ("GET", r"/api/(me|roles|tenants|regions|nodes|networks|pools|firewall-groups|images|jobs|vms|keys|storage|scripts)", "instances.view"),
+    ("GET", r"/api/(me|roles|tenants|regions|nodes|networks|pools|firewall-groups|directories|images|jobs|vms|keys|storage|scripts)", "instances.view"),
+    ("*", r"/api/directories/.+", "infra.manage"),
     ("*", r"/api/scripts(/[^/]+)?", "instances.create"),
     ("GET", r"/api/vms/[^/]+/[^/]+/startup-log", "instances.operate"),
     ("*", r"/api/storage/[^/]+(/.*)?", "infra.manage"),
@@ -1367,6 +1368,121 @@ def delete_group(name: str):
     return {"ok": True}
 
 
+# ------------------------------------------------------ Active Directory ---
+# A directory is one Active Directory domain the portal knows: its name servers and an account that may join
+# computers to it. A Windows instance launched "with" a directory sets those name servers, joins the domain during
+# its first start and lets the chosen domain groups sign in, so no local users have to be created on it.
+DIRECTORIES_FILE = DATA_DIR / "directories.json"
+DOMAIN_RE = re.compile(r"^(?=.{3,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$")
+AD_ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@\\$-]{0,103}$")
+AD_GROUP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._$-]{0,63}$")
+AD_OU_RE = re.compile(r"^(OU|CN)=[A-Za-z0-9 ._,=-]{1,200}$", re.I)
+AD_PORTS = {53: "DNS", 88: "Kerberos", 389: "LDAP", 445: "SMB"}
+
+
+class Directory(BaseModel):
+    description: str = ""
+    domain: str
+    dns: List[str]                                  # name servers of the domain: the primary one first, then the backups
+    join_user: str
+    join_password: Optional[str] = None             # None when editing = keep the stored one
+    ou: str = ""                                    # where new computers go; empty = the domain's default (Computers)
+    login_groups: List[str] = ["Domain Users"]      # domain groups that may sign in over Remote Desktop
+    admin_groups: List[str] = []                    # domain groups that are administrators of the instance
+
+
+def load_directories() -> dict:
+    return load_json(DIRECTORIES_FILE, {})
+
+
+@app.get("/api/directories")
+def list_directories(request: Request):
+    """The directories, without their join password. Who may not manage them sees only what the launch form shows."""
+    manager = can(request.state.user, "infra.manage")
+    out = []
+    for name, d in sorted(load_directories().items()):
+        item = {"name": name, "description": d.get("description", ""), "domain": d["domain"], "dns": d["dns"],
+                "login_groups": d.get("login_groups", []), "admin_groups": d.get("admin_groups", [])}
+        if manager:
+            item.update(join_user=d["join_user"], ou=d.get("ou", ""), created=d.get("created"), created_by=d.get("created_by"))
+        out.append(item)
+    return out
+
+
+@app.put("/api/directories/{name}")
+def save_directory(name: str, body: Directory):
+    if not NAME_RE.match(name):
+        raise HTTPException(400, "Name: lowercase letters, digits and '-', at most 30 characters.")
+    domain = body.domain.strip().lower()
+    if not DOMAIN_RE.match(domain):
+        raise HTTPException(400, "Domain: the full name of the Active Directory domain, for example corp.example.com.")
+    servers = [s.strip() for s in body.dns if s and s.strip()]
+    try:
+        servers = [str(ipaddress.IPv4Address(s)) for s in servers]
+    except ValueError:
+        raise HTTPException(400, "Name servers must be plain IPv4 addresses, for example 10.10.10.5.")
+    if not 1 <= len(servers) <= 4 or len(set(servers)) != len(servers):
+        raise HTTPException(400, "Give one to four different name servers: the primary one first, then the backups.")
+    join_user = body.join_user.strip()
+    if not AD_ACCOUNT_RE.match(join_user):
+        raise HTTPException(400, "Join account: a domain account such as svc-join, svc-join@corp.example.com or CORP\\svc-join.")
+    ou = body.ou.strip()
+    if ou and not AD_OU_RE.match(ou):
+        raise HTTPException(400, "Organisational unit: its full name, for example OU=Servers,DC=corp,DC=example,DC=com.")
+    groups = {}
+    for label, given in (("login_groups", body.login_groups), ("admin_groups", body.admin_groups)):
+        groups[label] = list(dict.fromkeys(g.strip() for g in given if g and g.strip()))
+        if len(groups[label]) > 10 or any(not AD_GROUP_RE.match(g) for g in groups[label]):
+            raise HTTPException(400, "Groups: up to 10 group names of the domain, such as Domain Users or Server Admins "
+                                     "(letters, digits, spaces, '.', '-', '_').")
+    with _data_lock:
+        directories = load_directories()
+        old = directories.get(name, {})
+        password = body.join_password if body.join_password else old.get("join_password")
+        if not password:
+            raise HTTPException(400, "Give the password of the join account.")
+        if len(password) > 127 or any(ord(ch) < 32 for ch in password):
+            raise HTTPException(400, "The password of the join account has characters that cannot be used (or is longer than 127).")
+        made = {key: old[key] for key in ("created", "created_by") if key in old} or stamp()
+        directories[name] = {"description": body.description.strip()[:120], "domain": domain, "dns": servers, "join_user": join_user,
+                             "join_password": password, "ou": ou, **groups, **made}
+        save_json(DIRECTORIES_FILE, directories)
+        os.chmod(DIRECTORIES_FILE, 0o600)          # holds the join account's password: readable by the portal's account only
+    return {"ok": True}
+
+
+@app.delete("/api/directories/{name}")
+def delete_directory(name: str):
+    with _data_lock:
+        directories = load_directories()
+        if directories.pop(name, None) is None:
+            raise HTTPException(404, "That directory does not exist.")
+        save_json(DIRECTORIES_FILE, directories)
+        os.chmod(DIRECTORIES_FILE, 0o600)
+    return {"ok": True}                            # instances that joined stay in the domain; only new launches are affected
+
+
+@app.post("/api/directories/{name}/check")
+def check_directory(name: str):
+    """Tries the name servers of a directory from every node: can the node reach the ports a domain join needs?
+    An instance on a VLAN may see a different network than its node, so this is a first check, not a promise."""
+    directory = load_directories().get(name)
+    if directory is None:
+        raise HTTPException(404, "That directory does not exist.")
+    probe = "".join(f"for p in {' '.join(str(p) for p in AD_PORTS)}; do timeout 3 bash -c \"</dev/tcp/{ip}/$p\" 2>/dev/null "
+                    f"&& echo {ip} $p open || echo {ip} $p closed; done; " for ip in directory["dns"])
+    out = []
+    for node in load_nodes():
+        try:
+            done = node_run(node, ["bash", "-c", probe], timeout=20 * len(directory["dns"]))
+            seen = {(parts[0], int(parts[1])): parts[2] == "open" for parts in (line.split() for line in done.stdout.splitlines()) if len(parts) == 3}
+            out.append({"node": node["name"], "servers": [{"ip": ip, "ports": [{"port": port, "service": service, "open": seen.get((ip, port), False)}
+                                                                                 for port, service in AD_PORTS.items()]} for ip in directory["dns"]]})
+        except (subprocess.SubprocessError, OSError):
+            out.append({"node": node["name"], "error": "The node did not answer."})
+    return out
+
+
 # -------------------------------------------------------------------- VMs ---
 def vm_info(node_name: str, dom) -> dict:
     state, max_kb, _mem, vcpus, _cpu = dom.info()
@@ -1416,6 +1532,7 @@ def vm_info(node_name: str, dom) -> dict:
     return {"node": node_name, "folder": os.path.dirname(root_disk) if root_disk else None, "region": node_region(node_name), "tenant": vm_tenant(dom, root),
             "created": noted.get("created") or None, "created_by": noted.get("created_by") or None,
             "adopted": noted.get("adopted") or None, "adopted_by": noted.get("adopted_by") or None,
+            "directory": noted.get("directory") or None, "directory_state": noted.get("directory_state") or None,
             "name": dom.name(), "state": STATES.get(state, "unknown"),
             "vcpus": vcpus, "memory_mb": max_kb // 1024, "os": os_label,
             "family": "windows" if "microsoft" in os_id else "linux",
@@ -2331,6 +2448,7 @@ class VMCreate(BaseModel):
     extra_user: Optional[ExtraUser] = None
     extra_users: List[ExtraUser] = []
     ssh_password_login: bool = False
+    directory: Optional[str] = None                # Windows: join this Active Directory domain; its users sign in, no local users are made
 
 
 GUEST_USER_RE = re.compile(r"^[a-z][a-z0-9_-]{0,30}$")
@@ -2400,6 +2518,17 @@ def finish_setup(job: dict, node: dict):
             if not dom.isActive():
                 continue
             if guest_script(dom, "windows", "if (Test-Path C:\\firstlogon-done.txt) { 'done' } else { 'wait' }", wait=20).strip().endswith("done"):
+                if job.get("directory"):           # what the join step noted inside the instance; the restart below completes a join
+                    noted = guest_script(dom, "windows", "Get-Content C:\\ProgramData\\kvm-portal\\ad-join.log -ErrorAction SilentlyContinue | Out-String", wait=20)
+                    result = next((line.split("RESULT ", 1)[1].strip() for line in reversed(noted.splitlines()) if "RESULT " in line), "failed: the join step left no result")
+                    joined = result.startswith("joined")
+                    job["log"].append(f"Active Directory: joined {job['directory']}; its users can sign in after the restart." if joined
+                                      else f"Active Directory: joining {job['directory']} {result}")
+                    for line in noted.splitlines():
+                        if "WARNING" in line:
+                            job["log"].append("Active Directory: " + line.split("WARNING", 1)[1].strip())
+                    set_vm_meta(dom, directory_state="joined" if joined else "failed")
+                    record(job.get("by") or "", "join Active Directory domain " + job["directory"], f"{job['name']} @ {node['name']}", joined)
                 job["log"].append("Windows finished its setup. " + remove_setup_media(node, dom, restart=True))
                 return
         except libvirt.libvirtError:
@@ -2625,7 +2754,8 @@ def run_job(job: dict, node: dict, args: list, secrets_env: dict, firewall: bool
             del job["log"][:-200]
         succeeded = proc.wait() == 0
         if succeeded:                              # note the owner, the creator and the time on the instance itself
-            set_vm_meta(connect(node).lookupByName(job["name"]), tenant=job.get("tenant") or DEFAULT_TENANT, **stamp(job.get("by")))
+            set_vm_meta(connect(node).lookupByName(job["name"]), tenant=job.get("tenant") or DEFAULT_TENANT, **stamp(job.get("by")),
+                        **({"directory": job["directory"], "directory_state": "joining"} if job.get("directory") else {}))
         job["status"] = "done" if succeeded else "failed"
         if succeeded and job.get("cleanup"):
             threading.Thread(target=finish_setup, args=(job, node), daemon=True).start()
@@ -2695,6 +2825,22 @@ def launch(body: VMCreate, request: Request):
         raise HTTPException(400, "At most 10 additional users.")
     if len({g.username for g in guests}) != len(guests):
         raise HTTPException(400, "Each additional user needs a different name.")
+    directory = None
+    if body.directory:
+        directory = load_directories().get(body.directory)
+        if directory is None:
+            raise HTTPException(400, f"The Active Directory domain '{body.directory}' is not set up in the portal.")
+        if image["family"] != "windows" or from_iso:
+            raise HTTPException(400, "Only Windows instances that the portal sets up can join an Active Directory domain.")
+        if guests:
+            raise HTTPException(400, "This instance signs in through Active Directory, so it gets no additional local users. "
+                                     "Remove them, or choose local accounts.")
+        if len(body.name) > 15:
+            raise HTTPException(400, "The name becomes the computer name in the domain, which allows at most 15 characters.")
+        secrets_env["AD_JOIN_B64"] = base64.b64encode(json.dumps({
+            "domain": directory["domain"], "dns": directory["dns"], "user": directory["join_user"], "password": directory["join_password"],
+            "ou": directory.get("ou", ""), "login_groups": directory.get("login_groups", []),
+            "admin_groups": directory.get("admin_groups", [])}).encode()).decode()
     for number, guest in enumerate(guests, 1):
         who = f"Additional user '{guest.username}'"
         user_key = saved_key(user, guest.key_name) if guest.key_name else check_ssh_key(guest.ssh_key)
@@ -2790,7 +2936,9 @@ def launch(body: VMCreate, request: Request):
     has_firewall_filter = body.firewall is not None or bool(body.firewall_groups)
 
     job = {"id": uuid.uuid4().hex[:12], "name": body.name, "node": body.node, "image": image["label"], "tenant": tenant, "reserve": reserve, "by": user["user"],
-           "cleanup": body.remove_setup_discs and image["family"] == "windows" and not from_iso,
+           # the answer-file disc of a directory launch carries the join account's password: it is always removed
+           "cleanup": (body.remove_setup_discs or bool(directory)) and image["family"] == "windows" and not from_iso,
+           "directory": directory["domain"] if directory else None,
            "status": "running", "log": [], "started": time.time(), "finished": None}
     jobs[job["id"]] = job
     threading.Thread(target=run_job, args=(job, node, args, secrets_env, has_firewall_filter),

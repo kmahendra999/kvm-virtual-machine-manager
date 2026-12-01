@@ -256,6 +256,7 @@ async function loadStorage(nodeName) {
 const regionOf = (nodeName) => ((state.allNodes || []).find((n) => n.name === nodeName) || {}).region || 'default';
 const poolFor = (nodeName, network) => (state.pools || []).find((p) => p.region === regionOf(nodeName) && p.network === network);
 async function loadPools() { try { state.pools = await api('/pools'); } catch (err) { state.pools = state.pools || []; } }
+async function loadDirectories() { try { state.directories = await api('/directories'); } catch (err) { state.directories = state.directories || []; } }
 async function loadGroups() { try { state.groups = await api('/firewall-groups'); } catch (err) { state.groups = state.groups || []; } }
 
 async function loadNetworks() {
@@ -299,7 +300,7 @@ function render() {
   tenantPicker.value = state.tenant || '';
   renderJobs();
   const views = { dashboard: renderDashboard, instances: renderInstances, images: renderImages, nodes: renderNodes, networks: renderNetworks,
-    groups: renderGroups, regions: renderRegions, tenants: renderTenants, users: renderUsers, roles: renderRoles, keys: renderKeys, scripts: renderScripts, storage: renderStorage, security: renderSecurity, portalkey: renderPortalKey, activity: renderActivity, branding: renderBranding, launch: renderLaunch };
+    groups: renderGroups, directories: renderDirectories, regions: renderRegions, tenants: renderTenants, users: renderUsers, roles: renderRoles, keys: renderKeys, scripts: renderScripts, storage: renderStorage, security: renderSecurity, portalkey: renderPortalKey, activity: renderActivity, branding: renderBranding, launch: renderLaunch };
   views[state.view]();
   if (!['launch', 'dashboard'].includes(state.view)) $('#view-actions').insertAdjacentHTML('afterbegin', '<button data-act="page-refresh" title="Fetch this page\'s data again">&#8635; Refresh</button>');
 }
@@ -631,6 +632,66 @@ function showGroup(name) {
     <div id="grp-rules">${rulesEditor('grp', store.grp.rules)}</div>
     <span class="error" id="grp-error" role="alert"></span>
     <div class="toolbar"><button class="primary" data-act="group-save">${group ? 'Save group' : 'Create group'}</button><button data-act="close">Cancel</button></div>`);
+}
+
+function renderDirectories() {
+  $('#view-title').textContent = 'Active Directory';
+  $('#view-actions').innerHTML = '<button class="primary" data-act="directory-open">Add a domain</button>';
+  const dirs = state.directories;
+  $('#view').innerHTML = `<p class="muted" style="margin-top:0">An Active Directory domain you add here can be chosen when a Windows instance is launched. The instance then uses the domain's name servers, joins the domain while it is set up, and the users of the domain sign in. No local users are created on it.</p>
+    <div class="panel table-wrap"><table><thead><tr><th>Name</th><th>Domain</th><th>Name servers</th><th>Join account</th><th>May sign in</th><th>Added</th><th></th></tr></thead>
+    <tbody>${!dirs ? '<tr><td colspan="7" class="muted">Loading...</td></tr>' : dirs.map((d) => `<tr>
+      <td><span class="name">${esc(d.name)}</span><br><span class="muted">${esc(d.description)}</span></td>
+      <td>${esc(d.domain)}${d.ou ? `<br><span class="muted">${esc(d.ou)}</span>` : ''}</td>
+      <td class="mono">${d.dns.map((ip, i) => `${esc(ip)} <span class="muted">${i ? 'backup' : 'primary'}</span>`).join('<br>')}</td>
+      <td>${esc(d.join_user || '')}</td>
+      <td class="wrap">${esc(d.login_groups.join(', ') || '-')}${d.admin_groups.length ? `<br><span class="muted">Administrators: ${esc(d.admin_groups.join(', '))}</span>` : ''}</td>
+      <td class="nowrap">${made(d)}</td>
+      <td class="actions"><button class="small" data-act="directory-check" data-name="${esc(d.name)}">Check</button>
+        <button class="small" data-act="directory-open" data-name="${esc(d.name)}">Edit</button>
+        <button class="small danger" data-act="directory-delete" data-name="${esc(d.name)}">Delete</button></td>
+    </tr>`).join('') || '<tr><td colspan="7" class="muted">No domain yet. Add one to let Windows instances join it.</td></tr>'}</tbody></table></div>`;
+}
+
+function showDirectory(name) {
+  const d = (state.directories || []).find((x) => x.name === name);
+  store.dir = d ? { name: d.name, description: d.description, domain: d.domain, dns1: d.dns[0] || '', dns2: d.dns[1] || '', dns3: d.dns.slice(2).join(', '), user: d.join_user || '', password: '',
+                    ou: d.ou || '', login: d.login_groups.join(', '), admins: d.admin_groups.join(', '), isNew: false }
+    : { name: '', description: '', domain: '', dns1: '', dns2: '', dns3: '', user: '', password: '', ou: '', login: 'Domain Users', admins: '', isNew: true };
+  const s = store.dir;
+  const field = (label, bind, hint, extra = '') => `<label class="field"><span>${label}</span><input data-bind="dir.${bind}" value="${esc(s[bind])}" autocomplete="off" spellcheck="false" autocapitalize="none" ${extra}>${hint ? `<div class="hint">${hint}</div>` : ''}</label>`;
+  openDrawer(d ? `Active Directory domain ${name}` : 'Add an Active Directory domain', `
+    <div class="row">${field('Name in the portal', 'name', 'Lowercase letters, digits and dashes.', `placeholder="corp" maxlength="30" ${d ? 'disabled' : ''}`)}
+      ${field('Description', 'description', '', 'placeholder="Head office domain"')}</div>
+    ${field('Domain', 'domain', 'The full name of the domain.', 'placeholder="corp.example.com"')}
+    <h3>Name servers</h3>
+    <div class="row">${field('Primary name server', 'dns1', 'Usually a domain controller.', 'placeholder="10.10.10.5"')}
+      ${field('Backup name server', 'dns2', 'Used when the primary one does not answer.', 'placeholder="10.10.10.6"')}</div>
+    ${field('Further backups (optional)', 'dns3', 'Up to two more, separated by commas.', '')}
+    <h3>Account that joins computers to the domain</h3>
+    <div class="row">${field('Join account', 'user', 'A domain account, such as svc-join.', 'placeholder="svc-join"')}
+      ${field('Password', 'password', d ? 'Leave empty to keep the saved password.' : '', 'type="password" autocomplete="new-password"')}</div>
+    <p class="hint">Use an account made only for this, with the right to join computers and nothing else. The portal keeps its password in its own data folder, never shows it again, and hands it to an instance only while that instance is set up.</p>
+    ${field('Organisational unit for new computers (optional)', 'ou', 'Empty: the domain puts them in its default place (Computers).', 'placeholder="OU=Servers,DC=corp,DC=example,DC=com"')}
+    <h3>Who may sign in to the instances</h3>
+    ${field('Domain groups that may sign in with Remote Desktop', 'login', 'Separate several with commas. Empty: administrators only.', 'placeholder="Domain Users"')}
+    ${field('Domain groups that are administrators of the instance', 'admins', 'Domain Admins always are. Separate several with commas.', 'placeholder="Server Admins"')}
+    <span class="error" id="dir-error" role="alert"></span>
+    <div class="toolbar"><button class="primary" data-act="directory-save">${d ? 'Save' : 'Add domain'}</button><button data-act="close">Cancel</button></div>`);
+}
+
+async function showDirectoryCheck(name) {
+  openDrawer(`Check ${name}`, '<p class="muted">Trying the name servers from every node...</p>');
+  try {
+    const results = await api(`/directories/${encodeURIComponent(name)}/check`, { method: 'POST' });
+    openDrawer(`Check ${name}`, `<p class="muted" style="margin-top:0">Whether each node reaches what a domain join needs on the name servers. An instance on a VLAN uses that VLAN's route, so treat this as a first check.</p>
+      <div class="panel table-wrap"><table><thead><tr><th>Node</th><th>Name server</th><th>Reachable</th></tr></thead><tbody>
+      ${results.map((r) => (r.error ? `<tr><td>${esc(r.node)}</td><td colspan="2" class="muted">${esc(r.error)}</td></tr>`
+        : r.servers.map((srv) => `<tr><td>${esc(r.node)}</td><td class="mono">${esc(srv.ip)}</td>
+          <td>${srv.ports.map((p) => `<span class="badge ${p.open ? 'online' : 'offline'}">${esc(p.service)} ${p.port}: ${p.open ? 'yes' : 'no'}</span>`).join(' ')}</td></tr>`).join(''))).join('')
+        || '<tr><td colspan="3" class="muted">There are no nodes.</td></tr>'}</tbody></table></div>
+      <div class="toolbar"><button data-act="close">Close</button></div>`);
+  } catch (err) { openDrawer(`Check ${name}`, `<p class="error">${esc(err.message)}</p><div class="toolbar"><button data-act="close">Close</button></div>`); }
 }
 
 function renderRegions() {
@@ -1222,12 +1283,12 @@ async function openLaunch() {
     const online = state.nodes.filter((n) => n.online);
     if (!online.length) { toast('No node is online.', true); location.hash = '#instances'; return; }
     state.images = await api('/images?node=' + encodeURIComponent(online[0].name));
-    await Promise.all([loadPools(), loadGroups(), loadKeys(), loadScripts()]);
+    await Promise.all([loadPools(), loadGroups(), loadKeys(), loadScripts(), loadDirectories()]);
     const image = state.images[0];
     store.form = {
       name: '', node: online[0].name, os: image.os, image: image.id, type: 'kvm.medium', vcpus: 2, memory: 4, disk: 20,
       data: [], nics: [], gpus: [], keyName: '', pwlogin: false, users: [], storage: 'default', scripts: [], script: '', cleanDiscs: true,
-      firewall: true, rules: defaultRules(image.family), groups: [],
+      firewall: true, rules: defaultRules(image.family), groups: [], directory: '',
       tenant: state.tenant || ((state.tenants || []).find((t) => t.name === 'default') || (state.tenants || [])[0] || { name: 'default' }).name,
     };
     await loadLaunchNets();
@@ -1264,6 +1325,13 @@ function keyPicker(bind, value, label) {
     <option value="__new__">Create or upload a key pair...</option></select>`;
 }
 
+// The Active Directory domain chosen on the launch form; only a Windows instance the portal sets up can join one.
+function launchDirectory() {
+  const image = formImage();
+  if (!image || image.family !== 'windows' || image.kind === 'iso') return null;
+  return (state.directories || []).find((d) => d.name === store.form.directory) || null;
+}
+
 function drawLaunch() {
   const form = store.form;
   const image = formImage();
@@ -1273,6 +1341,8 @@ function drawLaunch() {
   const nets = activeNets();
   const osNames = [...new Set(state.images.map((i) => i.os))];
   const custom = form.type === 'custom';
+  const dirs = state.directories || [];
+  const dir = launchDirectory();
 
   const nics = form.nics.map((nic, i) => {
     const net = nets.find((n) => n.name === nic.network);
@@ -1329,6 +1399,18 @@ function drawLaunch() {
         ${linux ? `<div class="row"><label class="field"><span>Key pair for ${esc(image.login)}</span>${keyPicker('form.keyName', form.keyName, `Key pair for ${image.login}`)}
             <div class="hint">Sign in with the private key of this pair. Optional.</div></label><div></div></div>
           <div class="line-item"><label><input type="checkbox" data-bind="form.pwlogin" ${form.pwlogin ? 'checked' : ''}> Allow SSH sign-in with a password (off = keys only)</label></div>` : ''}
+        ${linux ? '' : `<div class="row"><label class="field"><span>Who signs in</span><select data-bind="form.directory" data-redraw aria-label="Who signs in">
+            <option value="">Local accounts on this instance</option>
+            ${dirs.map((d) => `<option value="${esc(d.name)}" ${d.name === form.directory ? 'selected' : ''}>Active Directory: ${esc(d.domain)} (${esc(d.name)})</option>`).join('')}</select>
+            <div class="hint">${dirs.length ? 'With Active Directory the instance joins the domain while it is set up, and the users of the domain sign in.'
+              : `No Active Directory domain is set up yet. ${can('infra.manage') ? 'Add one on the <a href="#directories">Active Directory</a> page.' : 'An administrator adds one on the Active Directory page.'}`}</div></label><div></div></div>`}
+        ${dir ? `<div class="panel box" style="margin-bottom:10px"><div class="box-body"><dl class="kv health">
+            <dt>Domain</dt><dd>${esc(dir.domain)}</dd>
+            <dt>Name servers</dt><dd class="mono">${esc(dir.dns.join(', '))}</dd>
+            <dt>May sign in</dt><dd>${esc(dir.login_groups.join(', ') || 'Only administrators')} <span class="muted">(Remote Desktop)</span></dd>
+            <dt>Admins</dt><dd>${esc(['Domain Admins', ...dir.admin_groups].join(', '))}</dd></dl></div></div>
+          <p class="hint">No local users are created. The instance uses the name servers above, so its network must reach them. The name becomes the computer name in the domain: at most 15 characters.
+            The local <code>${esc(image.login)}</code> account stays for emergencies; its password is under Login details.</p>` : `
         <h3>Additional users</h3>
         ${form.users.length ? `<div class="user-row user-head ${linux ? '' : 'no-key'}"><span>User name</span><span>Password</span>${linux ? '<span>Key pair</span>' : ''}<span>${linux ? 'Sudo' : 'Admin'}</span><span></span></div>` : '<p class="hint" style="margin-top:0">None. The instance gets only the administrator account above.</p>'}
         ${form.users.map((u, i) => `<div class="user-row ${linux ? '' : 'no-key'}">
@@ -1339,7 +1421,7 @@ function drawLaunch() {
             <button class="small" data-act="remove-user" data-id="${i}">Remove</button>
           </div>`).join('')}
         <button class="small" data-act="add-user-row" ${form.users.length >= 10 ? 'disabled' : ''}>Add user</button>
-        <p class="hint">Passwords: 8-64 characters, no spaces.${linux ? ' A user needs a password, a key pair, or both.' : ''}</p>`)}
+        <p class="hint">Passwords: 8-64 characters, no spaces.${linux ? ' A user needs a password, a key pair, or both.' : ''}</p>`}`)}
 
       ${iso ? '' : section(5, 'Startup script', `Optional. Runs once inside the instance at the end of its first start, as ${linux ? 'root' : 'administrator'}: use it to install and register agents or other software.`, `
         ${(state.scripts || []).filter((s) => s.family === image.family).map((s) => `<div class="line-item"><label><input type="checkbox" data-script="${esc(s.name)}" ${form.scripts.includes(s.name) ? 'checked' : ''}>
@@ -1366,7 +1448,8 @@ function drawLaunch() {
           <button class="small" data-act="remove-disk" data-id="${i}">Remove</button></div>`).join('')}
         <button class="small" data-act="add-disk" ${form.data.length >= 4 ? 'disabled' : ''}>Add new volume</button>
         <p class="hint">Data volumes are formatted and ${linux ? 'mounted under /data' : 'given the drive letters D:, E: and so on'} automatically.</p>
-        ${!linux && !iso ? `<div class="line-item"><label><input type="checkbox" data-bind="form.cleanDiscs" ${form.cleanDiscs ? 'checked' : ''}> Remove the setup discs when Windows has finished setting up (restarts it once, so only its own drives remain)</label></div>` : ''}`)}
+        ${dir ? '<p class="hint">The setup discs are removed when Windows has finished setting up (one restart). That restart also completes joining the domain.</p>'
+          : !linux && !iso ? `<div class="line-item"><label><input type="checkbox" data-bind="form.cleanDiscs" ${form.cleanDiscs ? 'checked' : ''}> Remove the setup discs when Windows has finished setting up (restarts it once, so only its own drives remain)</label></div>` : ''}`)}
 
       ${section(iso ? 7 : 8, 'Advanced: GPU', 'Pass a physical GPU of the node through to this instance.', gpus)}
     </div>
@@ -1389,7 +1472,7 @@ function drawSummary() {
       <dt>Storage</dt><dd>${form.disk} GB root${volumes ? ' + ' + volumes : ''}</dd>
       <dt>Network</dt><dd>${esc(form.nics.map((n) => n.network).join(', ') || 'none')}</dd>
       <dt>Firewall</dt><dd>${form.firewall ? `${form.rules.length} inbound rule${form.rules.length === 1 ? '' : 's'}${form.groups.length ? ' + ' + esc(form.groups.join(', ')) : ''}` : 'off'}</dd>
-      <dt>Users</dt><dd>${esc([image.login, ...form.users.map((u) => u.username.trim()).filter(Boolean)].join(', '))}</dd>
+      <dt>Users</dt><dd>${launchDirectory() ? `Active Directory<br><span class="muted">${esc(launchDirectory().domain)}</span>` : esc([image.login, ...form.users.map((u) => u.username.trim()).filter(Boolean)].join(', '))}</dd>
       <dt>GPU</dt><dd>${form.gpus.length || 'none'}</dd>
       <dt>Node</dt><dd>${esc(form.node)}</dd>
       ${(state.tenants || []).length > 1 ? `<dt>Tenant</dt><dd>${esc(form.tenant)}</dd>` : ''}
@@ -1423,7 +1506,8 @@ async function submitLaunch(button) {
     scripts: iso ? [] : form.scripts.filter((name) => (state.scripts || []).some((s) => s.name === name && s.family === image.family)),
     startup_script: iso ? null : form.script.trim() || null,
     key_name: linux && !iso ? form.keyName || null : null, ssh_password_login: linux && !iso && form.pwlogin,
-    extra_users: iso ? [] : form.users.filter((u) => u.username.trim() || u.password || u.key).map((u) => ({ username: u.username.trim(), password: u.password || null,
+    directory: launchDirectory() ? form.directory : null,
+    extra_users: iso || launchDirectory() ? [] : form.users.filter((u) => u.username.trim() || u.password || u.key).map((u) => ({ username: u.username.trim(), password: u.password || null,
       key_name: linux ? u.key || null : null, admin: u.admin })),
   };
   button.disabled = true;
@@ -1445,9 +1529,24 @@ function openDrawer(title, bodyHtml, footHtml = '') {
     <div class="drawer-head"><h2>${esc(title)}</h2><button data-act="close">Close</button></div>
     <div class="drawer-body">${bodyHtml}</div>
     ${footHtml ? `<div class="drawer-foot">${footHtml}</div>` : ''}</div>`;
+  if ($('#overlay').hidden) drawerTouched = false;      // a form that redraws itself keeps what was noted about it
   $('#overlay').hidden = false;
 }
-function closeDrawer() { $('#overlay').hidden = true; $('#overlay').innerHTML = ''; }
+function closeDrawer() { $('#overlay').hidden = true; $('#overlay').innerHTML = ''; drawerTouched = false; }
+
+// A side form with something typed in it closes only through its own buttons (Close, Cancel, Save), never by a click
+// beside it or the Escape key: such a click also happens when coming back from another tab or window, and when a
+// text selection ends outside the form. An untouched form still closes that way.
+let drawerTouched = false;
+let overlayPressed = false;       // the mouse button went down on the dimmed area itself, not inside the form
+function dismissDrawer() {
+  if (!drawerTouched) { closeDrawer(); return; }
+  const drawer = $('#overlay .drawer');
+  if (drawer) { drawer.classList.remove('nudge'); drawer.offsetWidth; drawer.classList.add('nudge'); }      // restart the short shake
+  toast('This form has unsaved entries. Use its Close or Cancel button to discard them.');
+}
+['input', 'change'].forEach((kind) => document.addEventListener(kind, (event) => { if (event.target.closest && event.target.closest('#overlay')) drawerTouched = true; }, true));
+document.addEventListener('mousedown', (event) => { overlayPressed = event.target.id === 'overlay'; }, true);
 
 function gpuName(nodeName, address) {
   const node = state.nodes.find((n) => n.name === nodeName);
@@ -1548,6 +1647,7 @@ function drawDetail() {
       ${item('Network interfaces', esc(vm.nics.map((n) => n.network).join(', ') || 'None'))}
       ${item('Firewall', vm.firewall ? 'On' : 'Off')}
       ${item('Login', `<span id="creds">${state.sel.creds || `<button class="link" data-act="creds" ${id}>Show login details</button>`}</span>`)}
+      ${vm.directory ? item('Sign-in', `Active Directory: ${esc(vm.directory)} <span class="badge ${vm.directory_state === 'joined' ? 'online' : vm.directory_state === 'failed' ? 'offline' : ''}">${vm.directory_state === 'joined' ? 'joined' : vm.directory_state === 'failed' ? 'join failed' : 'joining'}</span>`) : ''}
       ${item('Users', on ? 'Listed below' : 'Shown when the instance is running')}
       ${item('Created', made(vm))}
       ${item('Starts with the node', vm.autostart ? 'Yes' : 'No')}
@@ -1961,7 +2061,7 @@ async function vmAction(node, name, action, keepDisks = false) {
 const fwPath = () => `/vms/${encodeURIComponent(store.fw.node)}/${encodeURIComponent(store.fw.name)}/firewall`;
 
 document.addEventListener('click', async (event) => {
-  if (event.target.id === 'overlay') { closeDrawer(); return; }
+  if (event.target.id === 'overlay') { if (overlayPressed) dismissDrawer(); return; }
   const el = event.target.closest('[data-act]');
   if (!el) return;
   const { act, node, name, id, root } = el.dataset;
@@ -2074,6 +2174,24 @@ document.addEventListener('click', async (event) => {
       } catch (err) { $('#grp-error').textContent = err.message; }
       break;
     }
+    case 'directory-open': await loadDirectories(); showDirectory(name); break;
+    case 'directory-check': showDirectoryCheck(name); break;
+    case 'directory-save': {
+      syncInputs();
+      const d = store.dir;
+      const list = (text) => text.split(',').map((x) => x.trim()).filter(Boolean);
+      try {
+        await api('/directories/' + encodeURIComponent(d.name.trim()), { method: 'PUT', body: { description: d.description, domain: d.domain.trim(),
+          dns: [d.dns1, d.dns2, ...list(d.dns3)].map((x) => x.trim()).filter(Boolean), join_user: d.user.trim(), join_password: d.password || null,
+          ou: d.ou.trim(), login_groups: list(d.login), admin_groups: list(d.admins) } });
+        toast('Active Directory domain saved.'); closeDrawer(); await loadDirectories(); render();
+      } catch (err) { $('#dir-error').textContent = err.message; }
+      break;
+    }
+    case 'directory-delete':
+      if (!confirm(`Delete the Active Directory domain "${name}" from the portal? Instances that already joined stay in the domain; new instances can no longer choose it.`)) break;
+      try { await api('/directories/' + encodeURIComponent(name), { method: 'DELETE' }); toast('Active Directory domain deleted.'); await loadDirectories(); render(); } catch (err) { toast(err.message, true); }
+      break;
     case 'launch-group-remove': syncInputs(); form.groups = form.groups.filter((g) => g !== name); drawLaunch(); break;
     case 'group-delete':
       if (!confirm(`Delete firewall group "${name}"?`)) break;
@@ -2243,8 +2361,11 @@ document.addEventListener('change', async (event) => {
   if (el.id === 'region-select' || el.id === 'node-select') {
     if (el.id === 'region-select') state.region = el.value; else state.node = el.value;
     applyRegion();
-    if (state.view === 'launch') { store.form = null; openLaunch(); }
-    render();                       // show the narrowed view at once from what is already loaded ...
+    if (state.view === 'launch') {      // keep what was typed on the launch form while its node is still in the chosen scope
+      if (store.form && $('#launch-root')) syncInputs();
+      if (!store.form || !state.nodes.some((n) => n.name === store.form.node && n.online)) { store.form = null; openLaunch(); }
+    }
+    render();                      // show the narrowed view at once from what is already loaded ...
     await refresh();                // ... then fetch everything fresh for the new scope
     loadView();
     return;
@@ -2376,12 +2497,13 @@ document.addEventListener('submit', async (event) => {
   }
 });
 
-document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && !$('#overlay').hidden) closeDrawer(); });
+document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && !$('#overlay').hidden) dismissDrawer(); });
 
 function route() {
+  if (store.form && $('#launch-root')) syncInputs();      // leaving the launch page: remember what was typed, it is there again on return
   const view = location.hash.slice(1);
-  state.view = ['dashboard', 'instances', 'images', 'nodes', 'networks', 'groups', 'regions', 'tenants', 'users', 'roles', 'keys', 'scripts', 'storage', 'security', 'portalkey', 'activity', 'branding', 'launch'].includes(view) ? view : 'dashboard';
-  const needs = { images: 'instances.create', networks: 'instances.create', groups: 'instances.modify', nodes: 'infra.manage', regions: 'infra.manage',
+  state.view = ['dashboard', 'instances', 'images', 'nodes', 'networks', 'groups', 'directories', 'regions', 'tenants', 'users', 'roles', 'keys', 'scripts', 'storage', 'security', 'portalkey', 'activity', 'branding', 'launch'].includes(view) ? view : 'dashboard';
+  const needs = { images: 'instances.create', networks: 'instances.create', groups: 'instances.modify', directories: 'infra.manage', nodes: 'infra.manage', regions: 'infra.manage',
     tenants: 'access.manage', users: 'access.manage', roles: 'access.manage', keys: 'instances.create', scripts: 'instances.create', storage: 'infra.manage', security: 'access.manage', portalkey: 'access.manage', activity: 'access.manage', branding: 'access.manage', launch: 'instances.create' }[state.view];
   if (state.me && needs && !can(needs)) state.view = 'dashboard';        // pages this role cannot use
   render();
@@ -2395,6 +2517,7 @@ function loadView() {
   const view = state.view;
   const again = () => { if (state.view === view) render(); };
   if (view === 'groups') return loadGroups().then(again);
+  if (view === 'directories') return loadDirectories().then(again);
   if (view === 'images') return loadNodeImages();
   if (view === 'networks') return loadNetworks();
   if (view === 'nodes') return loadNetworks().then(again);

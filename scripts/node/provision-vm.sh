@@ -422,7 +422,64 @@ if [ "$KIND" = windows ]; then
     done
     add_command 'cmd /c "for %d in (D E F G H I J W X Y Z) do if exist %d:\virtio-win-guest-tools.exe start /wait %d:\virtio-win-guest-tools.exe /install /passive /norestart"'
     STARTUP_FILES=()
-    if [ -n "${STARTUP_SCRIPT_B64:-}" ]; then      # the user's own first-start script travels on the setup disc and runs last
+    if [ -n "${AD_JOIN_B64:-}" ]; then      # join an Active Directory domain: its users sign in, no local users are needed
+        # The settings (with the join account's password) travel on the answer-file disc, like the administrator's
+        # password; the portal deletes that disc when setup has finished. The computer joins before the user's own
+        # startup script runs and is a member after the restart that ends the setup.
+        printf '%s' "$AD_JOIN_B64" | base64 -d > "$TMP/ad-join.json"
+        cat > "$TMP/ad-join.ps1" <<'EOF'
+$ErrorActionPreference = 'Stop'
+$dir = 'C:\ProgramData\kvm-portal'
+New-Item -ItemType Directory -Force $dir | Out-Null
+$log = "$dir\ad-join.log"
+function Note($text) { Add-Content $log ("{0} {1}" -f (Get-Date -Format 'HH:mm:ss'), $text) }
+try {
+    $c = Get-Content (Join-Path $PSScriptRoot 'ad-join.json') -Raw | ConvertFrom-Json
+    $servers = @($c.dns)
+    Get-NetAdapter | Where-Object Status -eq 'Up' | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.ifIndex -ServerAddresses $servers }
+    Note "Name servers set to $($servers -join ', ')"
+    $found = $false
+    for ($i = 0; $i -lt 30 -and -not $found; $i++) {      # the network may need a moment after the address was set
+        try { Resolve-DnsName -Name "_ldap._tcp.dc._msdcs.$($c.domain)" -Type SRV -DnsOnly -ErrorAction Stop | Out-Null; $found = $true }
+        catch { Start-Sleep -Seconds 10 }
+    }
+    if (-not $found) { throw "the name servers $($servers -join ', ') do not answer for the domain $($c.domain). Check that the network of this instance reaches them." }
+    $user = $c.user
+    if ($user -notmatch '[\\@]') { $user = "$user@$($c.domain)" }
+    $credential = New-Object System.Management.Automation.PSCredential($user, (ConvertTo-SecureString $c.password -AsPlainText -Force))
+    $join = @{ DomainName = $c.domain; Credential = $credential; Force = $true }
+    if ($c.ou) { $join.OUPath = $c.ou }
+    Add-Computer @join
+    Note "Joined $($c.domain) as $env:COMPUTERNAME"
+
+    # Let the chosen domain groups in. The computer cannot look up domain names before its restart, so each group is
+    # found in the directory with the join account and added to the local group by its identifier.
+    $root = New-Object System.DirectoryServices.DirectoryEntry("LDAP://$($c.domain)", $user, $c.password)
+    function Add-DomainGroup($group, $localSid) {
+        try {
+            $search = New-Object System.DirectoryServices.DirectorySearcher($root, "(&(objectClass=group)(|(sAMAccountName=$group)(cn=$group)))")
+            $hit = $search.FindOne()
+            if (-not $hit) { throw "the domain has no group with that name" }
+            $sid = (New-Object System.Security.Principal.SecurityIdentifier($hit.Properties['objectsid'][0], 0)).Value
+            $local = (Get-LocalGroup -SID $localSid).Name
+            try { Add-LocalGroupMember -SID $localSid -Member $sid -ErrorAction Stop }
+            catch {
+                if ($_.Exception.Message -notmatch 'already a member') { ([ADSI]"WinNT://./$local,group").Add("WinNT://$sid") }
+            }
+            Note "Group '$group' added to '$local'"
+        } catch { Note "WARNING group '$group' was not added: $($_.Exception.Message)" }
+    }
+    foreach ($group in @($c.login_groups)) { if ($group) { Add-DomainGroup $group 'S-1-5-32-555' } }      # Remote Desktop Users
+    foreach ($group in @($c.admin_groups)) { if ($group) { Add-DomainGroup $group 'S-1-5-32-544' } }      # Administrators
+    Note 'RESULT joined'
+} catch {
+    Note "RESULT failed: $($_.Exception.Message)"
+}
+EOF
+        STARTUP_FILES+=("$TMP/ad-join.json" "$TMP/ad-join.ps1")
+        add_command 'cmd /c "for %d in (D E F G H I J W X Y Z) do if exist %d:\ad-join.ps1 powershell -NoProfile -ExecutionPolicy Bypass -File %d:\ad-join.ps1"'
+    fi
+    if [ -n "${STARTUP_SCRIPT_B64:-}" ]; then     # the user's own first-start script travels on the setup disc and runs last
         printf '%s' "$STARTUP_SCRIPT_B64" | base64 -d > "$TMP/startup.ps1"
         cat > "$TMP/kvm-portal-run.ps1" <<'EOF'
 $dir = 'C:\ProgramData\kvm-portal'
@@ -431,7 +488,7 @@ Copy-Item (Join-Path $PSScriptRoot 'startup.ps1') "$dir\startup.ps1" -Force
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$dir\startup.ps1" *> "$dir\startup.log"
 Add-Content "$dir\startup.log" "exit code $LASTEXITCODE"
 EOF
-        STARTUP_FILES=("$TMP/startup.ps1" "$TMP/kvm-portal-run.ps1")
+        STARTUP_FILES+=("$TMP/startup.ps1" "$TMP/kvm-portal-run.ps1")
         add_command 'cmd /c "for %d in (D E F G H I J W X Y Z) do if exist %d:\kvm-portal-run.ps1 powershell -NoProfile -ExecutionPolicy Bypass -File %d:\kvm-portal-run.ps1"'
     fi
     add_command 'cmd /c "echo done &gt; C:\firstlogon-done.txt"'

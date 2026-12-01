@@ -47,6 +47,7 @@ Click the picture to open the video ([docs/video/demo.mp4](docs/video/demo.mp4),
   instance, move an instance to another node.
 - **Images:** built-in cloud images, your own images captured from an instance, uploaded disk images and ISO installers.
 - **Launch options:** several users with passwords, key pairs and sudo, startup scripts, firewall rules, GPU passthrough, storage choice.
+- **Active Directory:** add a domain once (name servers, join account, groups that may sign in); a Windows instance launched with it joins the domain during setup, so domain users sign in and no local users are needed.
 - **Networking:** VLANs per node, IP pools per region with automatic addresses, firewall groups.
 - **Organisation:** regions, nodes, tenants with quotas, users with roles (built-in and custom), per-user scope.
 - **Administration:** activity log, security check of nodes and instances, rotation of the portal's SSH key, logo.
