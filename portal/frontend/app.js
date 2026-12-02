@@ -307,7 +307,7 @@ function render() {
   });
   renderJobs();
   const views = { dashboard: renderDashboard, instances: renderInstances, images: renderImages, nodes: renderNodes, networks: renderNetworks,
-    groups: renderGroups, directories: renderDirectories, hardware: renderHardware, alerts: renderAlerts, regions: renderRegions, tenants: renderTenants, users: renderUsers, roles: renderRoles, keys: renderKeys, scripts: renderScripts, storage: renderStorage, security: renderSecurity, portalkey: renderPortalKey, activity: renderActivity, branding: renderBranding, launch: renderLaunch };
+    groups: renderGroups, directories: renderDirectories, hardware: renderHardware, alerts: renderAlerts, archive: renderArchive, regions: renderRegions, tenants: renderTenants, users: renderUsers, roles: renderRoles, keys: renderKeys, scripts: renderScripts, storage: renderStorage, security: renderSecurity, portalkey: renderPortalKey, activity: renderActivity, branding: renderBranding, launch: renderLaunch };
   views[state.view]();
   if (!['launch', 'dashboard'].includes(state.view)) $('#view-actions').insertAdjacentHTML('afterbegin', '<button data-act="page-refresh" title="Fetch this page\'s data again">&#8635; Refresh</button>');
 }
@@ -2100,7 +2100,7 @@ document.addEventListener('click', async (event) => {
   const { act, node, name, id, root } = el.dataset;
   if (el.tagName === 'BUTTON') event.stopPropagation();
   if (act.startsWith('hw-')) { hwAction(act, el); return; }      // the Hardware section has its own file, hardware.js
-  if (act.startsWith('al-')) { alAction(act, el); return; }      // alerts and notifications: monitoring.js
+  if (act.startsWith('al-') || act.startsWith('ar-')) { alAction(act, el); return; }      // alerts, notifications and the archive: monitoring.js
   const form = store.form;
   switch (act) {
     case 'close': closeDrawer(); break;
@@ -2551,8 +2551,8 @@ document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && 
 function route() {
   if (store.form && $('#launch-root')) syncInputs();      // leaving the launch page: remember what was typed, it is there again on return
   const view = location.hash.slice(1);
-  state.view = ['dashboard', 'instances', 'images', 'nodes', 'networks', 'groups', 'directories', 'hardware', 'alerts', 'regions', 'tenants', 'users', 'roles', 'keys', 'scripts', 'storage', 'security', 'portalkey', 'activity', 'branding', 'launch'].includes(view) ? view : 'dashboard';
-  const needs = { images: 'instances.create', networks: 'instances.create', groups: 'instances.modify', directories: 'infra.manage', hardware: 'hardware.view', alerts: 'monitoring.manage', nodes: 'infra.manage', regions: 'infra.manage',
+  state.view = ['dashboard', 'instances', 'images', 'nodes', 'networks', 'groups', 'directories', 'hardware', 'alerts', 'archive', 'regions', 'tenants', 'users', 'roles', 'keys', 'scripts', 'storage', 'security', 'portalkey', 'activity', 'branding', 'launch'].includes(view) ? view : 'dashboard';
+  const needs = { images: 'instances.create', networks: 'instances.create', groups: 'instances.modify', directories: 'infra.manage', hardware: 'hardware.view', alerts: 'monitoring.manage', archive: 'monitoring.manage', nodes: 'infra.manage', regions: 'infra.manage',
     tenants: 'access.manage', users: 'access.manage', roles: 'access.manage', keys: 'instances.create', scripts: 'instances.create', storage: 'infra.manage', security: 'access.manage', portalkey: 'access.manage', activity: 'access.manage', branding: 'access.manage', launch: 'instances.create' }[state.view];
   if (state.me && needs && !can(needs)) state.view = 'dashboard';        // pages this role cannot use
   render();
@@ -2569,6 +2569,7 @@ function loadView() {
   if (view === 'directories') return loadDirectories().then(again);
   if (view === 'hardware') return loadHardware().then(again);
   if (view === 'alerts') { al.dirty = false; return loadAlerts().then(again); }
+  if (view === 'archive') { ar.dirty = false; return loadArchive().then(again); }
   if (view === 'images') return loadNodeImages();
   if (view === 'networks') return loadNetworks();
   if (view === 'nodes') return Promise.all([loadNetworks(), can('hardware.view') ? loadHardware() : null]).then(again);

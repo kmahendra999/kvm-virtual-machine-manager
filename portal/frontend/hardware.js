@@ -34,7 +34,10 @@ async function loadHwTab() {
   try {
     if (tab === 'dashboard') hw.data.dashboard = await api(hwPath('/dashboard'));
     else if (tab === 'system') hw.data.system = await api(hwPath('/system'));
-    else if (tab === 'history') hw.data.history = await api(`/history/server/${encodeURIComponent(name)}?span=${hw.span || '24h'}`);
+    else if (tab === 'history' && hw.span === 'archive') {      // history that left the portal: read from the bucket for the chosen days
+      hw.data.history = hw.arFirst && hw.arLast ? await api(`/archive/history/server/${encodeURIComponent(name)}?first=${hw.arFirst}&last=${hw.arLast}`)
+        : { metrics: {}, archive: true, choose: true, interval: 300, keep_days: 0, since: 0, until: 1 };
+    } else if (tab === 'history') hw.data.history = await api(`/history/server/${encodeURIComponent(name)}?span=${hw.span || '24h'}`);
     else if (tab === 'storage') hw.data.storage = await api(hwPath('/storage'));
     else if (tab === 'config') { hw.data.config = await api(hwPath('/config')); hw.order = null; }
     else if (tab === 'bios') hw.data.bios = await api(hwPath('/bios'));
@@ -52,7 +55,8 @@ function renderHardware() {
   // Keep what is being typed (a note) across the page's background refreshes, and fetch again when what is shown got old.
   const typing = document.activeElement && document.activeElement.closest && document.activeElement.closest('#hw-root') && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
   if (hw.dirty && hw.sel && ['config', 'bios', 'maintenance', 'idrac'].includes(hw.tab) && $('#hw-root')) return;      // unsaved edits: leave the page as it is
-  if (!hw.busy && state.user && ((hw.sel && Date.now() - hw.loadedAt > 15000) || (!hw.sel && Date.now() - hw.listAt > 20000))) {
+  const fromArchive = hw.sel && hw.tab === 'history' && hw.span === 'archive';      // read once on request, not again every few seconds
+  if (!hw.busy && state.user && !fromArchive && ((hw.sel && Date.now() - hw.loadedAt > 15000) || (!hw.sel && Date.now() - hw.listAt > 20000))) {
     hw.busy = true;
     (hw.sel ? loadHwTab() : loadHardware()).finally(() => { hw.busy = false; if (state.view === 'hardware' && !hw.sel) renderHardware(); });
   }
@@ -163,7 +167,7 @@ function drawHwSystem() {
 // Line charts of what the portal measured over time. One measure per chart, one axis; colours name the series only and
 // every series is also named in the legend with its latest value, so nothing depends on colour alone.
 const HW_SERIES_COLORS = ['#2a78d6', '#eb6834', '#1baf7a', '#eda100'];
-const HW_SPANS = [['6h', 'Last 6 hours'], ['24h', 'Last 24 hours'], ['7d', 'Last 7 days'], ['30d', 'Last 30 days'], ['90d', 'Last 90 days']];
+const HW_SPANS = [['6h', 'Last 6 hours'], ['24h', 'Last 24 hours'], ['7d', 'Last 7 days'], ['30d', 'Last 30 days'], ['90d', 'Last 90 days'], ['archive', 'Older: from the archive...']];
 const hwCharts = {};      // what each chart on the page shows, for the pointer read-out
 
 function hwChart(id, title, unit, series, since, until) {
@@ -229,8 +233,13 @@ function drawHwHistory() {
   const reached = looks.length ? Math.round((looks.reduce((t, p) => t + p[1], 0) / looks.length) * 1000) / 10 : null;
   const minutes = Math.round(h.interval / 60);
   return `<div class="toolbar" style="margin-top:0"><select data-hw-span aria-label="Time range" style="width:auto">${HW_SPANS.map(([key, label]) => `<option value="${key}" ${key === (hw.span || '24h') ? 'selected' : ''}>${label}</option>`).join('')}</select>
-      <span class="spacer"></span><span class="muted" style="align-self:center">${reached === null ? '' : `Controller answered ${reached}% of the looks · `}measured every ${minutes < 1 ? `${h.interval} seconds` : minutes === 1 ? 'minute' : `${minutes} minutes`}, kept ${h.keep_days} days</span></div>
-    ${!Object.keys(m).length ? `<div class="panel empty">Nothing has been measured for this server in the chosen time yet.<br><span class="muted">The portal looks at every server every ${minutes < 1 ? `${h.interval} seconds` : `${minutes} minute${minutes === 1 ? '' : 's'}`}. History starts when a server is added.</span></div>` : `
+      ${h.archive ? `<input type="date" id="hw-ar-first" value="${esc(hw.arFirst || '')}" aria-label="First day" style="width:auto"><span style="align-self:center">to</span>
+        <input type="date" id="hw-ar-last" value="${esc(hw.arLast || '')}" aria-label="Last day" style="width:auto"><button data-act="hw-ar-load">Load from the archive</button>` : ''}
+      <span class="spacer"></span><span class="muted" style="align-self:center">${h.archive ? (h.choose ? 'Choose up to 31 days' : `${h.days_found.length} day${h.days_found.length === 1 ? '' : 's'} read from the bucket${h.days_missing.length ? `, ${h.days_missing.length} not there` : ''}`)
+        : `${reached === null ? '' : `Controller answered ${reached}% of the looks · `}measured every ${minutes < 1 ? `${h.interval} seconds` : minutes === 1 ? 'minute' : `${minutes} minutes`}, kept ${h.keep_days} days`}</span></div>
+    ${h.choose ? '<div class="panel empty">Choose the first and the last day, then press "Load from the archive".<br><span class="muted">This reads the daily history files that the portal sent to your S3 bucket. Set the bucket up under Monitoring, Archive to S3.</span></div>'
+    : h.archive && !Object.keys(m).length ? `<div class="panel empty">The bucket has no history of this server for those days.${h.days_missing.length ? `<br><span class="muted">No file for: ${esc(h.days_missing.slice(0, 8).join(', '))}${h.days_missing.length > 8 ? ' ...' : ''}</span>` : ''}</div>`
+    : !Object.keys(m).length ? `<div class="panel empty">Nothing has been measured for this server in the chosen time yet.<br><span class="muted">The portal looks at every server every ${minutes < 1 ? `${h.interval} seconds` : `${minutes} minute${minutes === 1 ? '' : 's'}`}. History starts when a server is added.</span></div>` : `
     ${hwChart('power', 'Power draw', 'W', [{ name: 'Power draw', points: pick('power.watts') }], h.since, h.until)}
     ${hwChart('temps', 'Temperatures', '°C', temps.slice(0, 4).map((k) => ({ name: k.slice(5).replace(/^System Board /, '').replace(/ Temp$/, ''), points: m[k] })), h.since, h.until)}
     ${temps.length > 4 ? `<p class="hint">Showing 4 of the ${temps.length} temperature sensors that are recorded.</p>` : ''}
@@ -683,6 +692,11 @@ async function hwAction(act, el) {
           ${hwChart('node-disk', 'Storage in use', 'GB', [{ name: 'Storage in use', points: m['storage.used_gb'] || [] }], h.since, h.until)}`}`);
         break;
       }
+      case 'hw-ar-load':
+        hw.arFirst = $('#hw-ar-first').value; hw.arLast = $('#hw-ar-last').value;
+        if (!hw.arFirst || !hw.arLast) { toast('Choose the first and the last day.', true); break; }
+        el.disabled = true; el.textContent = 'Reading...'; document.activeElement.blur();
+        await loadHwTab(); break;
       case 'hw-goto': hw.sel = name; hw.tab = 'dashboard'; hw.data = {}; hw.tabError = ''; hw.loadedAt = Date.now(); hw.dirty = false;
         if (location.hash === '#hardware') { renderHardware(); await loadHwTab(); } else location.hash = '#hardware';
         break;

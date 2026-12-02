@@ -4659,6 +4659,10 @@ import alerts  # noqa: E402  (alert rules and notification channels; evaluated a
 
 app.include_router(alerts.router)
 
+import archive  # noqa: E402  (daily export of logs and history to S3-compatible storage, and reading old history back)
+
+app.include_router(archive.router)
+
 if SPICE_DIR.is_dir():
     app.mount("/spice", StaticFiles(directory=str(SPICE_DIR)), name="spice")
 if NOVNC_DIR.is_dir():

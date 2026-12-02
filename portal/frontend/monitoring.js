@@ -93,6 +93,53 @@ function drawAlChannel() {
     <div class="toolbar"><button class="primary" data-act="al-channel-save">${f.id ? 'Save' : 'Add channel'}</button><button data-act="close">Cancel</button></div>`);
 }
 
+// ---------------------------------------------------------------- archive ---
+const ar = { data: null, loadedAt: 0, busy: false, dirty: false };
+['input', 'change'].forEach((kind) => document.addEventListener(kind, (event) => { if (event.target.closest && event.target.closest('#ar-root')) ar.dirty = true; }, true));
+
+async function loadArchive() {
+  try { ar.data = await api('/archive'); ar.error = ''; } catch (err) { ar.error = err.message; }
+  ar.loadedAt = Date.now();
+}
+
+function renderArchive() {
+  $('#view-title').textContent = 'Archive to S3';
+  $('#view-actions').innerHTML = '';
+  if (ar.dirty && $('#ar-root')) return;                          // unsaved entries: leave the form as it is
+  if (!ar.busy && state.user && Date.now() - ar.loadedAt > (ar.data && ar.data.running ? 4000 : 20000)) { ar.busy = true; loadArchive().finally(() => { ar.busy = false; if (state.view === 'archive') renderArchive(); }); }
+  const d = ar.data;
+  if (!d) { $('#view').innerHTML = `<div class="panel empty">${ar.error ? esc(ar.error) : 'Loading...'}</div>`; return; }
+  const field = (label, id, value, extra = '', hint = '') => `<label class="field"><span>${label}</span><input id="${id}" value="${esc(value)}" autocomplete="off" spellcheck="false" ${extra}>${hint ? `<div class="hint">${hint}</div>` : ''}</label>`;
+  const tick = (id, on, label) => `<div class="line-item"><label><input type="checkbox" id="${id}" ${on ? 'checked' : ''}> ${label}</label></div>`;
+  const r = d.result;
+  $('#view').innerHTML = `<div id="ar-root">
+    <p class="muted" style="margin-top:0">Once a day the portal sends the servers' logs and the measured history to a bucket on S3-compatible storage, and removes files there that are older than you want to keep. The portal itself keeps ${esc(d.keep_days)} days of history; older history can be looked at again from the bucket, on a server's History tab.</p>
+
+    <div class="panel box" style="margin-bottom:20px"><div class="box-head"><h2>Last run</h2>${d.running ? '<span class="badge creating">running now</span>' : ''}</div><div class="box-body">
+      ${r ? `<dl class="kv"><dt>When</dt><dd>${esc(r.time)} ${r.by_hand ? '<span class="muted">(started by hand)</span>' : ''}</dd><dt>Result</dt><dd><span class="badge ${r.ok ? 'online' : 'offline'}">${r.ok ? 'completed' : 'completed with errors'}</span></dd>
+        <dt>Files sent</dt><dd>${esc(r.uploaded)}</dd><dt>Old files removed</dt><dd>${esc(r.deleted)}</dd>${r.errors.length ? `<dt>Errors</dt><dd class="wrap error">${r.errors.map(esc).join('<br>')}</dd>` : ''}</dl>` : '<p class="muted" style="margin:0">No run yet.</p>'}
+      <div class="toolbar"><button data-act="ar-test" ${d.ready ? '' : 'disabled'}>Test the bucket</button><button data-act="ar-run" ${d.ready && !d.running ? '' : 'disabled'}>Run now</button></div>
+      ${d.ready ? '' : '<p class="hint">Save the storage settings below first.</p>'}</div></div>
+
+    <div class="panel box"><div class="box-head"><h2>Storage</h2></div><div class="box-body">
+      ${field('Storage address', 'ar-endpoint', d.endpoint, 'placeholder="https://s3.ap-south-1.amazonaws.com"', 'The address of the S3 service, without the bucket. For MinIO or similar, for example https://minio.example.com:9000.')}
+      <div class="row">${field('Bucket', 'ar-bucket', d.bucket, 'placeholder="kvm-portal-archive"', 'It must already exist.')}${field('Folder in the bucket (optional)', 'ar-prefix', d.prefix, 'placeholder="portal"')}</div>
+      <div class="row">${field('Region', 'ar-region', d.region, '', 'us-east-1 when your storage has no regions.')}${field('Access key', 'ar-access', d.access_key)}</div>
+      ${field('Secret key', 'ar-secret', '', 'type="password" autocomplete="new-password"', d.has_secret ? 'Leave empty to keep the saved secret key. It is never shown again.' : 'Kept in the portal\'s data folder and never shown again.')}
+      ${tick('ar-path', d.path_style, 'Put the bucket name in the address path (usual for MinIO, Ceph and other S3-compatible storage; switch off for Amazon S3 with a dotted bucket host)')}
+      ${tick('ar-verify', d.verify_tls, 'Check the storage\'s certificate (switch off only for your own storage with a self-signed certificate)')}
+      <h3>What is sent, and when</h3>
+      <div class="row">${field('Every day at', 'ar-time', d.time, 'type="time"', `Your local time. The portal's clock for this now shows ${esc(d.portal_time)}.`)}<div></div></div>
+      ${tick('ar-logs', d.logs, 'Server logs: the system event log and the lifecycle log of every server, as CSV files')}
+      ${tick('ar-history', d.history, 'History: everything measured (power, temperatures, fans, health, node load), one compressed file per day')}
+      <h3>How long files stay in the bucket</h3>
+      <div class="row">${field('Keep logs for (days)', 'ar-logs-days', d.logs_days, 'type="number" min="1" max="3650"')}${field('Keep history for (days)', 'ar-history-days', d.history_days, 'type="number" min="1" max="3650"')}</div>
+      <p class="hint">At every run the portal removes its own files that are older than this from the bucket. Other files in the bucket are not touched.</p>
+      ${tick('ar-enabled', d.enabled, '<strong>Send to the bucket every day</strong>')}
+      <div class="toolbar"><button class="primary" data-act="ar-save">Save</button><button data-act="ar-reload">Undo my edits</button></div></div></div>
+  </div>`;
+}
+
 function alFail(err) { const box = $('#al-error'); if (box && !$('#overlay').hidden) box.textContent = err.message; else toast(err.message, true); }
 
 async function alAction(act, el) {
@@ -135,6 +182,22 @@ async function alAction(act, el) {
         toast(silent ? `Saved. ${silent} rule${silent === 1 ? ' is' : 's are'} on without a channel: ${silent === 1 ? 'it is' : 'they are'} listed on this page but sent nowhere.` : 'Alert rules saved.');
         al.dirty = false; await loadAlerts(); renderAlerts(); break;
       }
+      case 'ar-reload': ar.dirty = false; await loadArchive(); renderArchive(); break;
+      case 'ar-save': {
+        const v = (id2) => $('#' + id2).value.trim();
+        await api('/archive', { method: 'PUT', body: { enabled: $('#ar-enabled').checked, endpoint: v('ar-endpoint'), region: v('ar-region'), bucket: v('ar-bucket'), prefix: v('ar-prefix'), access_key: v('ar-access'),
+          secret_key: $('#ar-secret').value || null, path_style: $('#ar-path').checked, verify_tls: $('#ar-verify').checked, time: v('ar-time') || '02:00', utc_offset: -new Date().getTimezoneOffset(),
+          logs: $('#ar-logs').checked, history: $('#ar-history').checked, logs_days: Number(v('ar-logs-days')), history_days: Number(v('ar-history-days')) } });
+        toast('Archive settings saved. Use "Test the bucket" to check them.'); ar.dirty = false; await loadArchive(); renderArchive(); break;
+      }
+      case 'ar-test':
+        el.disabled = true;
+        try { await api('/archive/test', { method: 'POST' }); toast('The bucket works: a test file was written, read back, listed and removed.'); } finally { el.disabled = false; }
+        break;
+      case 'ar-run':
+        await api('/archive/run', { method: 'POST' }); toast('The archive run has started.');
+        setTimeout(async () => { ar.loadedAt = 0; if (state.view === 'archive' && !ar.dirty) { await loadArchive(); renderArchive(); } }, 2500);
+        break;
       case 'al-monitor-save':
         await api('/monitor/settings', { method: 'PUT', body: { interval: Number($('#al-interval').value) * 60, keep_days: Number($('#al-keep').value) } });
         toast('Monitoring settings saved.'); break;
