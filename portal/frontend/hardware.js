@@ -3,7 +3,7 @@
 // defines functions, which use app.js's helpers ($, esc, api, toast, can, state, store, openDrawer, closeDrawer, made) when called.
 
 const hw = { list: null, sel: null, tab: 'dashboard', logKind: 'sel', data: {}, tabError: '', loadedAt: 0, listAt: 0, busy: false };
-const HW_TABS = [['dashboard', 'Dashboard'], ['system', 'System'], ['storage', 'Storage'], ['config', 'Configuration'], ['bios', 'BIOS'], ['logs', 'Logs and jobs']];
+const HW_TABS = [['dashboard', 'Dashboard'], ['system', 'System'], ['storage', 'Storage'], ['config', 'Configuration'], ['bios', 'BIOS'], ['maintenance', 'Maintenance'], ['logs', 'Logs and jobs']];
 // While something on the Configuration or BIOS tab is edited and not yet saved, the page is not refreshed under the user.
 ['input', 'change'].forEach((kind) => document.addEventListener(kind, (event) => { if (event.target.closest && event.target.closest('#hw-root .hw-edit')) hw.dirty = true; }, true));
 const HW_POWER = {      // action -> label, and a question to ask first when it interrupts the server
@@ -37,6 +37,7 @@ async function loadHwTab() {
     else if (tab === 'storage') hw.data.storage = await api(hwPath('/storage'));
     else if (tab === 'config') { hw.data.config = await api(hwPath('/config')); hw.order = null; }
     else if (tab === 'bios') hw.data.bios = await api(hwPath('/bios'));
+    else if (tab === 'maintenance') hw.data.maintenance = await api(hwPath('/maintenance'));
     else if (kind === 'jobs') hw.data.jobs = await api(hwPath('/jobs'));
     else hw.data[kind] = await api(hwPath('/logs/' + kind));
     hw.tabError = '';
@@ -82,7 +83,7 @@ function drawHwServer() {
   $('#view-actions').innerHTML = '<button data-act="hw-list">&lsaquo; All servers</button>';
   const body = hw.tabError ? `<div class="panel empty"><p class="error" style="margin:0 0 10px">${esc(hw.tabError)}</p><button data-act="hw-reload">Try again</button></div>`
     : hw.tab === 'dashboard' ? drawHwDashboard() : hw.tab === 'system' ? drawHwSystem() : hw.tab === 'storage' ? drawHwStorage()
-      : hw.tab === 'config' ? drawHwConfig() : hw.tab === 'bios' ? drawHwBios() : drawHwLogs();
+      : hw.tab === 'config' ? drawHwConfig() : hw.tab === 'bios' ? drawHwBios() : hw.tab === 'maintenance' ? drawHwMaintenance() : drawHwLogs();
   $('#view').innerHTML = `<div id="hw-root">
     <div class="panel" style="margin-bottom:16px"><div class="hw-head"><div><strong class="name">${esc(server.name)}</strong>
         <span class="muted">${esc([server.model, server.service_tag, server.controller].filter(Boolean).join(' · '))}</span></div>
@@ -286,6 +287,53 @@ function drawHwBios() {
       <p class="hint">The controller keeps the changes and the BIOS applies them at the next restart of the server. Nothing changes on the running server until then.</p>` : ''}</div>`;
 }
 
+function drawHwMaintenance() {
+  const m = hw.data.maintenance;
+  if (!m) return '<div class="panel empty">Loading...</div>';
+  const manage = m.changes && can('hardware.manage');
+  const box = (title, body) => `<div class="panel box" style="margin-bottom:20px"><div class="box-head"><h2>${title}</h2></div><div class="box-body">${body}</div></div>`;
+  const shot = hw.shot || {};
+  return `<div class="hw-edit">
+    ${m.changes ? '' : '<p class="muted">This server has an iDRAC8: firmware updates, diagnostics, the support report and screen pictures are done on the controller\'s own page for now. Restarting the controller works here.</p>'}
+    <div class="panel box" style="margin-bottom:20px"><div class="box-head"><h2>Firmware</h2></div>
+      <div class="table-wrap"><table><thead><tr><th>Component</th><th>Installed version</th><th>Version before</th><th></th></tr></thead><tbody>
+      ${m.firmware.map((f) => `<tr><td>${esc(f.name)}</td><td class="mono">${esc(f.version)}</td><td class="mono">${f.previous ? esc(f.previous.version) : '<span class="muted">-</span>'}</td>
+        <td class="actions">${manage && f.previous ? `<button class="small" data-act="hw-fw-back" data-id="${esc(f.previous.id)}" data-name="${esc(f.name)}" data-kind="${esc(f.previous.version)}">Go back to ${esc(f.previous.version)}</button>` : ''}</td></tr>`).join('')
+        || '<tr><td colspan="4" class="muted">No firmware reported.</td></tr>'}</tbody></table></div>
+      ${manage ? `<div class="box-body"><h3 style="margin-top:0">Update firmware</h3>
+        <p class="muted" style="margin-top:0">Use a Dell update file for this server model (a name such as BIOS_XXXXX_WN64_2.20.1.EXE). The controller checks that the file fits the server and runs the update as a job; some components are updated at the next restart.</p>
+        <div class="line-item"><span style="width:150px">From this computer</span><input type="file" id="hw-fw-file" accept=".exe,.bin,.d9,.d10,.efi" style="flex:1"><button class="small" data-act="hw-fw-upload">Upload and update</button></div>
+        <div class="line-item"><span style="width:150px">From an address</span><input id="hw-fw-url" placeholder="http://10.0.0.5/firmware/BIOS_2.20.1.EXE" aria-label="Address of the update file" autocomplete="off" spellcheck="false" style="flex:1"><button class="small" data-act="hw-fw-url">Update</button></div>
+        <p class="hint" id="hw-fw-note">Follow the update under Logs and jobs, Job queue. Do not power the server off while a firmware job runs.</p></div>` : ''}</div>
+    ${m.changes ? box('Screen', `<p class="muted" style="margin-top:0">A picture of what the server's own screen shows, taken by the controller. To work on the screen with keyboard and mouse, open the controller's page and start its virtual console there.</p>
+      <div class="toolbar" style="margin-top:0"><button data-act="hw-screen" data-kind="now">Show the screen now</button><button data-act="hw-screen" data-kind="crash">Show the last crash screen</button>
+        ${m.host ? `<a href="https://${esc(m.host)}" target="_blank" rel="noopener noreferrer" style="align-self:center">Open the controller's page</a>` : ''}</div>
+      ${shot.png ? `<p class="hint">${shot.kind === 'crash' ? 'Last crash screen' : 'Screen'}, taken ${esc(shot.at)}</p><img alt="${shot.kind === 'crash' ? 'Last crash screen of the server' : 'Screen of the server'}" src="data:image/png;base64,${shot.png}" style="max-width:100%;border:1px solid var(--line);border-radius:6px;background:#000">`
+        : shot.none ? `<p class="hint">${esc(shot.none)}</p>` : ''}`) : ''}
+    ${manage ? box('Diagnostics', `<p class="muted" style="margin-top:0">Dell's built-in hardware tests for processors, memory, disks, fans and power supplies. <strong>The server is restarted</strong> to run them and is not available meanwhile: about 5 minutes for the express run, an hour or more for the extended one.</p>
+      <div class="toolbar" style="margin-top:0"><button data-act="hw-diag-run" data-kind="express">Run express diagnostics</button><button data-act="hw-diag-run" data-kind="extended">Run extended diagnostics</button><button data-act="hw-diag-result">Show the last result</button></div>
+      ${hw.diag ? (hw.diag.text ? `<pre class="mono" style="white-space:pre-wrap;max-height:340px;overflow:auto;margin-bottom:0">${esc(hw.diag.text)}</pre>` : `<p class="hint">${esc(hw.diag.none)}</p>`) : ''}`) : ''}
+    ${manage ? box('Support report', `<p class="muted" style="margin-top:0">The controller collects its hardware inventory, settings and logs into one archive, the file Dell support asks for. Collecting takes a few minutes on a real server.</p>
+      <div class="toolbar" style="margin-top:0"><button data-act="hw-support">Collect and download</button></div>`) : ''}
+    ${can('hardware.manage') ? box('Controller', `<p class="muted" style="margin-top:0">Restart the controller itself (${esc(m.controller)}) when it stops answering properly. The server and its operating system keep running; the controller is away for about two minutes.</p>
+      <div class="toolbar" style="margin-top:0"><button class="danger" data-act="hw-idrac-restart">Restart the controller</button></div>`) : ''}</div>`;
+}
+
+function hwSaveBlob(filename, blob) {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = filename;
+  document.body.appendChild(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+}
+
+// Requests that do not speak JSON both ways (a file upload, an archive download) go past app.js's api().
+async function hwRaw(route, options) {
+  const res = await fetch('/api' + route, options);
+  if (!res.ok) { let detail = ''; try { detail = (await res.json()).detail; } catch (err) { /* not JSON */ } throw new Error(detail || `The portal answered ${res.status}.`); }
+  return res;
+}
+
 function hwDownload(filename, text) {
   const link = document.createElement('a');
   link.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
@@ -428,7 +476,7 @@ async function hwAction(act, el) {
         if (!confirm(`Remove server "${name}" from the portal? Nothing changes on the server itself; the portal forgets its address, password and notes.`)) break;
         await api('/hardware/' + encodeURIComponent(name), { method: 'DELETE' });
         toast('Server removed.'); if (hw.sel === name) hw.sel = null; await loadHardware(); renderHardware(); break;
-      case 'hw-open': hw.sel = name; hw.tab = 'dashboard'; hw.data = {}; hw.tabError = ''; hw.loadedAt = Date.now(); renderHardware(); await loadHwTab(); break;
+      case 'hw-open': hw.sel = name; hw.tab = 'dashboard'; hw.data = {}; hw.shot = null; hw.diag = null; hw.tabError = ''; hw.loadedAt = Date.now(); renderHardware(); await loadHwTab(); break;
       case 'hw-list': hw.sel = null; renderHardware(); loadHardware().then(() => { if (state.view === 'hardware' && !hw.sel) renderHardware(); }); break;
       case 'hw-tab': hw.tab = id; hw.tabError = ''; hw.loadedAt = Date.now(); renderHardware(); await loadHwTab(); break;
       case 'hw-log': hw.tab = 'logs'; hw.logKind = id; hw.tabError = ''; hw.data[id] = null; hw.loadedAt = Date.now(); renderHardware(); await loadHwTab(); break;
@@ -488,6 +536,52 @@ async function hwAction(act, el) {
       case 'hw-bios-discard':
         if (!confirm(`Discard the BIOS changes of ${hw.sel} that are waiting for a restart? A waiting boot order change is discarded too.`)) break;
         await api(hwPath('/bios/pending'), { method: 'DELETE' }); toast('The waiting changes were discarded.'); hw.dirty = false; await loadHwTab(); break;
+      case 'hw-fw-upload': {
+        const file = ($('#hw-fw-file').files || [])[0];
+        if (!file) { toast('Choose an update file first.', true); break; }
+        if (!confirm(`Update the firmware of ${hw.sel} with "${file.name}"?\n\nThe controller checks that the file fits this server. Do not power the server off while the update runs.`)) break;
+        el.disabled = true; $('#hw-fw-note').textContent = `Sending ${file.name} (${(file.size / 1048576).toFixed(1)} MB) to the controller...`;
+        try {
+          const done = await (await hwRaw(hwPath('/firmware/upload?filename=' + encodeURIComponent(file.name)), { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file })).json();
+          toast(`The controller took the file and started job ${done.job}.`); hw.dirty = false; await loadHwTab();
+        } finally { el.disabled = false; if ($('#hw-fw-note')) $('#hw-fw-note').textContent = 'Follow the update under Logs and jobs, Job queue.'; }
+        break;
+      }
+      case 'hw-fw-url': {
+        const url = $('#hw-fw-url').value.trim();
+        if (!confirm(`Update the firmware of ${hw.sel} from ${url}?\n\nDo not power the server off while the update runs.`)) break;
+        const done = await api(hwPath('/firmware/url'), { method: 'POST', body: { url } });
+        toast(`The controller started job ${done.job}.`); hw.dirty = false; await loadHwTab(); break;
+      }
+      case 'hw-fw-back': {
+        if (!confirm(`Go back to version ${el.dataset.kind} of ${name} on ${hw.sel}?\n\nThe controller installs the earlier version as a job; the BIOS needs a restart of the server for it.`)) break;
+        const done = await api(hwPath('/firmware/rollback'), { method: 'POST', body: { id } });
+        toast(`The controller started job ${done.job}.`); await loadHwTab(); setTimeout(() => { if (hw.tab === 'maintenance' && !hw.dirty) loadHwTab(); }, 6000); break;
+      }
+      case 'hw-screen': {
+        el.disabled = true;
+        try { hw.shot = { ...(await api(hwPath('/screen?kind=' + el.dataset.kind))), kind: el.dataset.kind, at: new Date().toLocaleTimeString() }; } finally { el.disabled = false; }
+        drawHwServer(); break;
+      }
+      case 'hw-diag-run': {
+        const extended = el.dataset.kind === 'extended';
+        if (!confirm(`Run ${extended ? 'extended' : 'express'} diagnostics on ${hw.sel}?\n\nTHE SERVER IS RESTARTED NOW and runs the tests instead of its operating system: about ${extended ? 'an hour or more' : '5 minutes'}. Everything running on it stops.`)) break;
+        const done = await api(hwPath('/diagnostics/run'), { method: 'POST', body: { extended } });
+        toast(`Diagnostics started as job ${done.job}.`); break;
+      }
+      case 'hw-diag-result': hw.diag = await api(hwPath('/diagnostics/result')); drawHwServer(); break;
+      case 'hw-support': {
+        el.disabled = true; toast('The controller is collecting the report. This can take a few minutes.');
+        try {
+          const res = await hwRaw(hwPath('/support-report'), { method: 'POST' });
+          const named = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '');
+          hwSaveBlob(named ? named[1] : `${hw.sel}-support.zip`, await res.blob()); toast('Support report saved.');
+        } finally { el.disabled = false; }
+        break;
+      }
+      case 'hw-idrac-restart':
+        if (!confirm(`Restart the controller of ${hw.sel}?\n\nThe server keeps running. The portal cannot reach this server for about two minutes.`)) break;
+        await api(hwPath('/controller/restart'), { method: 'POST' }); toast('The controller is restarting.'); break;
       case 'hw-vd-new': {
         const c = hw.data.storage.controllers.find((x) => x.id === id);
         store.hwv = { controller: id, name: '', level: (c.levels.find((l) => l.id === 'RAID1') || c.levels[0] || {}).id || '', drives: [], size: '' };

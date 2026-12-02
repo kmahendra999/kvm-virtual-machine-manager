@@ -114,6 +114,57 @@ state["media"] = {"CD": {"image": None, "types": ["CD", "DVD"]}, "RemovableDisk"
 state["exports"] = {}
 
 
+# Installed firmware. The BIOS and the controller keep their previous version, to go back to it.
+state["firmware"] = [{"name": name, "version": version, "previous": previous, "key": key} for name, version, previous, key in [
+    ("BIOS", BIOS, "2.18.1" if GEN != "16G" else "1.5.8", "bios"), ("Integrated Dell Remote Access Controller", FIRMWARE, "6.10.80.00" if not IDRAC8 else "2.85.85.85", "idrac"),
+    ("Lifecycle Controller", FIRMWARE, None, "lc"), (RAID, "51.16.0-5150" if not IDRAC8 else "25.5.9.0001", None, "perc"), ("System CPLD", "1.0.6", None, "cpld"),
+    ("Power Supply.Slot.1", "00.1D.7D", None, "psu"), ("Power Supply.Slot.2", "00.1D.7D", None, "psu"),
+    ("Broadcom Gigabit Ethernet BCM5720", "22.31.6", None, "network"), ("Backplane 1", "4.35", None, "backplane"), ("Dell OS Driver Pack", "23.03.04", None, "drivers")]]
+state["diagnostics"] = None
+PNG_SIZE = (320, 200)
+
+
+def png(kind: str) -> bytes:
+    """A small picture of the server's screen: a sign-in screen while it runs, black when off, blue for a crash."""
+    import struct
+    import zlib
+    width, height = PNG_SIZE
+    back = {"off": (0, 0, 0), "crash": (0, 80, 200)}.get(kind, (0, 60, 110))
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        for x in range(width):
+            box = kind == "on" and 110 <= x < 210 and 85 <= y < 115            # the sign-in box
+            lines = kind == "crash" and y in range(60, 140, 16) and 40 <= x < 240
+            rows.extend((235, 235, 235) if box or lines else back)
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b"")
+
+
+def update_from(filename: str):
+    """Which component a Dell update package is for, and its version, read from the file name as Dell names them."""
+    lowered = filename.lower()
+    key = "bios" if "bios" in lowered else "idrac" if "idrac" in lowered else "perc" if "perc" in lowered or "raid" in lowered else "network" if "network" in lowered or "nic" in lowered else None
+    found = __import__("re").search(r"(\d+\.\d+\.\d+(?:\.\d+)?)", filename)
+    return key, found.group(1) if found else None
+
+
+def start_update(filename: str):
+    """Queues a firmware update; returns the answer for the controller to give."""
+    if not filename.lower().endswith((".exe", ".bin", ".d9", ".d10", ".efi")):
+        return error(400, "The file is not a valid Dell Update Package.", "IDRAC.2.9.RED008")
+    key, version = update_from(filename)
+    part = next((p for p in state["firmware"] if p["key"] == key), None)
+    if part is None or not version:
+        return error(400, "Unable to apply the update package because it is not applicable to this system.", "IDRAC.2.9.RED006")
+    if version == part["version"]:
+        return error(400, "The specified firmware version is already installed.", "IDRAC.2.9.RED063")
+    jid = job("Firmware Update: " + part["name"], 4)
+    state["jobs"][0]["_apply"] = (key, version)
+    return Response(status_code=202, headers={"Location": "/redfish/v1/TaskService/Tasks/" + jid})
+
+
 def apply_pending():
     """What waits for a restart is applied by the restart: BIOS settings and the boot order."""
     if state["bios_pending"]:
@@ -166,6 +217,14 @@ def tick():
             if left <= 0:
                 j.update(JobState="Failed" if j["_fail"] else "Completed", PercentComplete=100, EndTime=now(),
                          Message="Job failed." if j["_fail"] else "Job completed successfully.", MessageId="RED004" if j["_fail"] else "RED001")
+                if j.get("_apply") and not j["_fail"]:          # a finished firmware update: the new version is installed, the old one kept
+                    key, version = j.pop("_apply")
+                    for part in state["firmware"]:
+                        if part["key"] == key:
+                            part["previous"], part["version"] = (part["version"] if key in ("bios", "idrac") else None), version
+                    log("Firmware update to version %s completed." % version, message_id="SUP1906", sel=False)
+                if j.get("_diagnostics"):
+                    state["diagnostics"] = j.pop("_diagnostics")
             else:
                 j.update(JobState="Running", PercentComplete=max(1, min(99, int(100 - left * 25))), Message="Job in progress.")
 
@@ -219,7 +278,7 @@ def resources() -> dict:
 
     system = {"@odata.id": systems, "Id": "System.Embedded.1", "Name": "System", "Manufacturer": "Dell Inc.", "Model": MODEL_NAME, "SKU": TAG,
               "SerialNumber": "CN%d" % (7000000000 + SERIAL * 13), "PartNumber": "0%dA%02d" % (SERIAL % 9000 + 1000, SERIAL % 90), "AssetTag": state["asset_tag"],
-              "HostName": "WIN-%s" % TAG if on else "", "PowerState": state["power"], "BiosVersion": BIOS, "SystemType": "Physical",
+              "HostName": "WIN-%s" % TAG if on else "", "PowerState": state["power"], "BiosVersion": state["firmware"][0]["version"], "SystemType": "Physical",
               "UUID": "4c4c4544-0042-%04d-8059-c2c04f%06d" % (SERIAL % 10000, SERIAL % 1000000),
               "Status": {"Health": "OK", "HealthRollup": "OK", "State": "Enabled" if on else "StandbyOffline"},
               "ProcessorSummary": {"Count": SOCKETS, "Model": CPU, "LogicalProcessorCount": SOCKETS * CORES * 2, "Status": status()},
@@ -273,7 +332,7 @@ def resources() -> dict:
                      for name, volts in [("PS1 Voltage 1", 230.0), ("PS2 Voltage 2", 230.0), ("System Board 3.3V A PG", 3.3), ("System Board 5V SWITCH PG", 5.0), ("CPU1 VCORE PG", 1.8), ("CPU2 VCORE PG", 1.8)]],
         "Redundancy": [{"MemberId": "SystemBoardPSRedundancy", "Name": "System Board PS Redundancy", "Mode": "N+m", "Status": status()}]}
 
-    out[managers] = {"@odata.id": managers, "Id": "iDRAC.Embedded.1", "Name": "Manager", "ManagerType": "BMC", "Model": GEN + " Monolithic", "FirmwareVersion": FIRMWARE,
+    out[managers] = {"@odata.id": managers, "Id": "iDRAC.Embedded.1", "Name": "Manager", "ManagerType": "BMC", "Model": GEN + " Monolithic", "FirmwareVersion": state["firmware"][1]["version"],
                      "DateTime": now(), "Status": status(), "EthernetInterfaces": ref(managers + "/EthernetInterfaces"),
                      "Actions": {"#Manager.Reset": {"target": managers + "/Actions/Manager.Reset", "ResetType@Redfish.AllowableValues": ["GracefulRestart"]}}}
     out[managers + "/EthernetInterfaces"] = collection(managers + "/EthernetInterfaces", {"NIC.1": {
@@ -289,13 +348,17 @@ def resources() -> dict:
     else:
         out["/redfish/v1/LicenseService/Licenses"] = collection("/redfish/v1/LicenseService/Licenses", {license_entry["Id"]: license_entry})
 
-    firmware = [("BIOS", BIOS), ("Integrated Dell Remote Access Controller", FIRMWARE), ("Lifecycle Controller", FIRMWARE), (RAID, "51.16.0-5150" if not IDRAC8 else "25.5.9.0001"),
-                ("System CPLD", "1.0.6"), ("Power Supply.Slot.1", "00.1D.7D"), ("Power Supply.Slot.2", "00.1D.7D"),
-                ("Broadcom Gigabit Ethernet BCM5720 - " + mac(1), "22.31.6"), ("Backplane 1", "4.35"), ("Dell OS Driver Pack", "23.03.04")]
-    out["/redfish/v1/UpdateService"] = {"@odata.id": "/redfish/v1/UpdateService", "Id": "UpdateService", "ServiceEnabled": True, "FirmwareInventory": ref("/redfish/v1/UpdateService/FirmwareInventory")}
-    out["/redfish/v1/UpdateService/FirmwareInventory"] = collection("/redfish/v1/UpdateService/FirmwareInventory", {
-        "Installed-%d-%s" % (100 + i, version): {"Id": "Installed-%d-%s" % (100 + i, version), "Name": name, "Version": version, "Updateable": True, "Status": status(),
-                                                 "Oem": {"Dell": {"DellSoftwareInventory": {"InstallationDate": "2023-03-22T10:1%d:00Z" % (i % 10)}}}} for i, (name, version) in enumerate(firmware)})
+    out["/redfish/v1/UpdateService"] = {"@odata.id": "/redfish/v1/UpdateService", "Id": "UpdateService", "ServiceEnabled": True, "FirmwareInventory": ref("/redfish/v1/UpdateService/FirmwareInventory"),
+                                        "MultipartHttpPushUri": "/redfish/v1/UpdateService/MultipartUpload",
+                                        "Actions": {"#UpdateService.SimpleUpdate": {"target": "/redfish/v1/UpdateService/Actions/UpdateService.SimpleUpdate"}}}
+    inventory = {}
+    for i, part in enumerate(state["firmware"]):
+        for kind, version in (("Installed", part["version"]), ("Previous", part["previous"])):
+            if version:
+                fid = "%s-%d-%s" % (kind, 100 + i, version)
+                inventory[fid] = {"Id": fid, "Name": part["name"], "Version": version, "Updateable": True, "Status": status(),
+                                  "Oem": {"Dell": {"DellSoftwareInventory": {"InstallationDate": "2023-03-22T10:1%d:00Z" % (i % 10), "ComponentID": str(100 + i)}}}}
+    out["/redfish/v1/UpdateService/FirmwareInventory"] = collection("/redfish/v1/UpdateService/FirmwareInventory", inventory)
 
     system["Boot"]["BootOrder"] = list(state["boot_order"])
     system["Boot"]["BootOptions"] = ref(systems + "/BootOptions")
@@ -638,6 +701,101 @@ async def task(jid: str):
             return JSONResponse(state["exports"][jid])       # a finished export answers with the profile itself
         return JSONResponse({"@odata.id": "/redfish/v1/TaskService/Tasks/" + jid, "Id": jid, "TaskState": "Completed" if found["JobState"] == "Completed" else "Exception",
                              "TaskStatus": "OK" if found["JobState"] == "Completed" else "Critical", "Messages": [{"Message": found["Message"], "MessageId": found["MessageId"]}]})
+
+
+@app.post("/redfish/v1/UpdateService/Actions/UpdateService.SimpleUpdate")
+async def simple_update(request: Request):
+    image = str((await request.json()).get("ImageURI") or "")
+    with lock:
+        tick()
+        if image.startswith("/redfish/v1/UpdateService/FirmwareInventory/Previous-"):      # going back to the version before
+            number = image.rsplit("/", 1)[-1].split("-")[1]
+            part = state["firmware"][int(number) - 100] if number.isdigit() and 0 <= int(number) - 100 < len(state["firmware"]) else None
+            if part is None or not part["previous"]:
+                return error(400, "There is no previous version of this firmware to go back to.", "IDRAC.2.9.RED007")
+            jid = job("Firmware Rollback: " + part["name"], 4)
+            state["jobs"][0]["_apply"] = (part["key"], part["previous"])
+            return Response(status_code=202, headers={"Location": "/redfish/v1/TaskService/Tasks/" + jid})
+        if IDRAC8:
+            return read_only()
+        if not image.lower().startswith(("http://", "https://", "nfs://")):
+            return error(400, "Unable to transfer the firmware image because the address is not reachable or not supported.", "IDRAC.2.9.RED009")
+        return start_update(image.rsplit("/", 1)[-1])
+
+
+@app.post("/redfish/v1/UpdateService/MultipartUpload")
+async def multipart_upload(request: Request):
+    body = await request.body()
+    if IDRAC8:
+        return read_only()
+    found = __import__("re").search(rb'name="UpdateFile";\s*filename="([^"]+)"', body)
+    with lock:
+        tick()
+        if found is None or b'name="UpdateParameters"' not in body:
+            return error(400, "The request body is not a valid firmware upload.", "Base.1.12.MalformedJSON")
+        return start_update(found.group(1).decode(errors="replace"))
+
+
+@app.post(MANAGER + "/Actions/Manager.Reset")
+async def restart_controller(request: Request):
+    kind = (await request.json()).get("ResetType")
+    if kind != "GracefulRestart":
+        return error(400, "The value %s for the property ResetType is not in the list of acceptable values." % kind, "Base.1.12.PropertyValueNotInList")
+    with lock:
+        log("The controller was restarted.", message_id="RAC0182", sel=False)
+    return empty()
+
+
+LC_SERVICE = MANAGER + "/Oem/Dell/DellLCService/Actions/DellLCService."
+
+
+@app.post(LC_SERVICE + "{action}")
+async def lifecycle_service(action: str, request: Request):
+    body = await request.json()
+    if IDRAC8:
+        return error(404, "Unable to complete the operation because the resource entered is not found.", "IDRAC.2.9.SYS403")
+    with lock:
+        tick()
+        if action == "ExportServerScreenShot":
+            kind = body.get("FileType")
+            if kind not in ("ServerScreenShot", "LastCrashScreenShot", "Preboot"):
+                return error(400, "The value for the property FileType is not in the list of acceptable values.", "Base.1.12.PropertyValueNotInList")
+            picture = png("crash" if kind == "LastCrashScreenShot" else "on" if state["power"] == "On" else "off")
+            return JSONResponse({"ServerScreenShotFile": base64.b64encode(picture).decode(), "@Message.ExtendedInfo": [{"Message": "Successfully Completed Request", "MessageId": "Base.1.12.Success"}]})
+        if action == "SupportAssistCollection":
+            jid = job("SupportAssist Collection", 3)
+            return Response(status_code=202, headers={"Location": "/redfish/v1/TaskService/Tasks/" + jid})
+        if action == "RunePSADiagnostics":
+            if any(j["Name"].startswith("Remote Diagnostics") and j["JobState"] in ("Scheduled", "Running") for j in state["jobs"]):
+                return error(409, "A diagnostics job is already running.", "IDRAC.2.9.SYS098")
+            mode = body.get("RunMode", "Express")
+            jid = job("Remote Diagnostics (%s)" % mode, 4)
+            state["jobs"][0]["_diagnostics"] = "\n".join(["Dell Diagnostics (%s)" % mode, "Service Tag: " + TAG, "Finished: " + now(), "", "** Processor - Stress Test ** Pass", "** Memory - MemBIST ** Pass",
+                                                         "** Hard Drive - SMART ** Pass", "** Fan - Speed Test ** Pass", "** Power Supply - Status ** Pass", "", "Result: PASS, no errors found."])
+            log("Remote diagnostics were started; the server restarts to run them.", message_id="SYS096", sel=False)
+            return Response(status_code=202, headers={"Location": "/redfish/v1/TaskService/Tasks/" + jid})
+        if action == "ExportePSADiagnosticsResult":
+            if state["diagnostics"] is None:
+                return error(400, "Unable to export the diagnostics results because the results do not exist.", "IDRAC.2.9.SYS099")
+            return Response(status_code=202, headers={"Location": "/redfish/v1/Dell/diags.txt"})
+    return error(404, "The action %s is not supported by the resource." % action, "Base.1.12.ActionNotSupported")
+
+
+@app.get("/redfish/v1/Dell/diags.txt")
+async def diagnostics_file():
+    return Response(state["diagnostics"] or "", media_type="text/plain")
+
+
+@app.get("/redfish/v1/Dell/sacollect.zip")
+async def support_file():
+    import io
+    import zipfile
+    buffer = io.BytesIO()
+    with lock, zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("tsr/sysinfo/inventory.txt", "Model: %s\nService Tag: %s\nBIOS: %s\niDRAC: %s\n" % (MODEL_NAME, TAG, state["firmware"][0]["version"], state["firmware"][1]["version"]))
+        archive.writestr("tsr/logs/lclog.txt", "\n".join("%s %s %s" % (e["Created"], e["MessageId"], e["Message"]) for e in state["lc"]))
+        archive.writestr("tsr/README.txt", "Simulated technical support report.\n")
+    return Response(buffer.getvalue(), media_type="application/zip")
 
 
 STORAGE = SYSTEM + "/Storage/" + CONTROLLER

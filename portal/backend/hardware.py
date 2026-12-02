@@ -73,6 +73,12 @@ core.ACTIVITY_RULES[:0] = [
     ("DELETE", r"/api/hardware/(?P<x>[^/]+)/bios/pending", lambda g, b: ("Discarded pending BIOS settings of server", g["x"])),
     ("POST", r"/api/hardware/(?P<x>[^/]+)/profile/export", lambda g, b: ("Exported configuration profile of server", g["x"])),
     ("POST", r"/api/hardware/(?P<x>[^/]+)/profile/import", lambda g, b: ("Imported configuration profile into server", g["x"])),
+    ("POST", r"/api/hardware/(?P<x>[^/]+)/firmware/url", lambda g, b: ("Started firmware update on server", f"{g['x']}: {str(b.get('url'))[:120]}")),
+    ("POST", r"/api/hardware/(?P<x>[^/]+)/firmware/upload", lambda g, b: ("Started firmware update on server", f"{g['x']}: {str(b.get('filename'))[:120]}")),
+    ("POST", r"/api/hardware/(?P<x>[^/]+)/firmware/rollback", lambda g, b: ("Started firmware rollback on server", f"{g['x']}: {str(b.get('id'))[:80]}")),
+    ("POST", r"/api/hardware/(?P<x>[^/]+)/controller/restart", lambda g, b: ("Restarted controller of server", g["x"])),
+    ("POST", r"/api/hardware/(?P<x>[^/]+)/support-report", lambda g, b: ("Collected support report of server", g["x"])),
+    ("POST", r"/api/hardware/(?P<x>[^/]+)/diagnostics/run", lambda g, b: ("Started diagnostics on server", g["x"])),
     ("POST", r"/api/hardware/(?P<x>[^/]+)/notes", lambda g, b: ("Added a note to server", g["x"])),
     ("DELETE", r"/api/hardware/(?P<x>[^/]+)/notes/(?P<n>[^/]+)", lambda g, b: ("Deleted a note of server", g["x"])),
 ]
@@ -937,6 +943,221 @@ def import_profile(name: str, body: ProfileImport, request: Request):
     if isinstance(answer, dict) and answer.get("TaskState") == "Exception":
         raise HTTPException(409, "The controller could not apply the profile: " + "; ".join(m.get("Message") or "" for m in answer.get("Messages") or []))
     return {"ok": True}
+
+
+# ---------------------------------------------------------- maintenance ---
+UPDATE_SERVICE = "/redfish/v1/UpdateService"
+LC_ACTIONS = (MANAGER + "/Oem/Dell/DellLCService/Actions/DellLCService.", "/redfish/v1/Dell/Managers/iDRAC.Embedded.1/DellLCService/Actions/DellLCService.")
+MAX_FIRMWARE_BYTES = 2 * 1024 ** 3
+FIRMWARE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,150}\.(exe|bin|d9|d10|efi)$", re.I)
+
+
+def exchange(rf: Redfish, method: str, path: str, body=None, headers: Optional[dict] = None, timeout: Optional[int] = None) -> tuple:
+    """One request that gives back everything: (status, headers, raw answer). 'body' is bytes or pieces of bytes (with a Content-Length header)."""
+    context = ssl.create_default_context()
+    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+    conn = http.client.HTTPSConnection(rf.name, rf.port, timeout=timeout or rf.timeout, context=context)
+    try:
+        conn.connect()
+        seen = hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()
+        if rf.fingerprint and not secrets.compare_digest(seen, rf.fingerprint):
+            raise HTTPException(502, f"{rf.host} shows a different certificate than when it was added, so the portal did not sign in.")
+        conn.request(method, path, body=body, headers={"Accept": "*/*", "Authorization": rf.auth, **(headers or {})})
+        response = conn.getresponse()
+        return response.status, {key.lower(): value for key, value in response.getheaders()}, response.read()
+    except (socket.timeout, TimeoutError):
+        raise HTTPException(502, f"{rf.host} did not answer in time.")
+    except (OSError, http.client.HTTPException) as exc:
+        raise HTTPException(502, f"{rf.host} cannot be reached: {exc}.")
+    finally:
+        conn.close()
+
+
+def as_json(raw: bytes):
+    try:
+        return json.loads(raw) if raw else None
+    except ValueError:
+        return None
+
+
+def job_started(rf: Redfish, status: int, headers: dict, raw: bytes) -> dict:
+    """The answer to an action the controller runs as a job: the job's id, or the controller's reason for refusing."""
+    if status >= 400:
+        raise HTTPException(409 if status in (400, 405, 409, 500) else 404 if status == 404 else 502, rf.reason(as_json(raw)))
+    return {"ok": True, "job": (headers.get("location") or "").rstrip("/").rsplit("/", 1)[-1]}
+
+
+def lc_action(rf: Redfish, action: str, body: dict, timeout: int = 60) -> tuple:
+    """Dell's lifecycle service keeps its actions under one of two addresses, depending on the firmware."""
+    answer = (404, {}, b"")
+    for base in LC_ACTIONS:
+        answer = exchange(rf, "POST", base + action, json.dumps(body).encode(), {"Content-Type": "application/json"}, timeout)
+        if answer[0] != 404:
+            break
+    return answer
+
+
+@router.get("/api/hardware/{name}/maintenance")
+def maintenance(name: str, request: Request):
+    server = server_for(request, name)
+    found = client(server).first(UPDATE_SERVICE + "/FirmwareInventory" + EXPAND)
+    if found is None:
+        raise HTTPException(502, "This controller did not hand out its firmware list.")
+    entries = members(found)
+    earlier = {f.get("Name"): {"id": f.get("Id") or "", "version": f.get("Version") or ""} for f in entries if str(f.get("Id") or "").startswith("Previous")}
+    installed = [{"id": f.get("Id") or "", "name": f.get("Name") or "", "version": f.get("Version") or "", "previous": earlier.get(f.get("Name"))}
+                 for f in entries if str(f.get("Id") or "").startswith(("Installed", "Current")) or not re.match(r"^(Previous|Available)", str(f.get("Id") or ""))]
+    return {"changes": settings_changes(server), "controller": server.get("controller") or "", "host": server["host"], "firmware": sorted(installed, key=lambda f: f["name"])}
+
+
+class FirmwareAddress(BaseModel):
+    url: str
+
+
+@router.post("/api/hardware/{name}/firmware/url")
+def firmware_from_address(name: str, body: FirmwareAddress, request: Request):
+    server = server_for(request, name)
+    need_settings(server, "Updating firmware")
+    url = body.url.strip()
+    if not re.match(r"^(https?|nfs)://[^\s'\"<>]{4,400}$", url, re.I):
+        raise HTTPException(400, "Give the address of an update file the controller can fetch itself, for example http://10.0.0.5/firmware/BIOS_2.20.1.EXE (http, https or nfs).")
+    rf = client(server, timeout=60)
+    spec = {"ImageURI": url, "TransferProtocol": url.split(":", 1)[0].upper(), "@Redfish.OperationApplyTime": "Immediate"}
+    return job_started(rf, *exchange(rf, "POST", UPDATE_SERVICE + "/Actions/UpdateService.SimpleUpdate", json.dumps(spec).encode(), {"Content-Type": "application/json"}))
+
+
+def push_firmware(rf: Redfish, path: str, filename: str, size: int) -> dict:
+    boundary = "----kvmportal" + secrets.token_hex(12)
+    parameters = json.dumps({"Targets": [], "@Redfish.OperationApplyTime": "Immediate", "Oem": {}})
+    head = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"UpdateParameters\"\r\nContent-Type: application/json\r\n\r\n{parameters}\r\n"
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"UpdateFile\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n").encode()
+    tail = f"\r\n--{boundary}--\r\n".encode()
+
+    def pieces():
+        yield head
+        with open(path, "rb") as handle:
+            while True:
+                block = handle.read(1024 * 1024)
+                if not block:
+                    break
+                yield block
+        yield tail
+    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}", "Content-Length": str(len(head) + size + len(tail))}
+    return job_started(rf, *exchange(rf, "POST", UPDATE_SERVICE + "/MultipartUpload", pieces(), headers, timeout=900))
+
+
+@router.post("/api/hardware/{name}/firmware/upload")
+async def firmware_from_file(name: str, filename: str, request: Request):
+    """Takes an update file from the browser and hands it to the controller. The file is kept only while it is passed on."""
+    server = server_for(request, name)
+    need_settings(server, "Updating firmware")
+    filename = os.path.basename(filename.replace("\\", "/")).strip()
+    if not FIRMWARE_NAME_RE.match(filename):
+        raise HTTPException(400, "Choose a Dell update file: its name ends in .EXE, .BIN, .d9, .d10 or .efi.")
+    folder = core.DATA_DIR / "tmp"
+    folder.mkdir(exist_ok=True)
+    path = folder / f"firmware-{secrets.token_hex(8)}.part"
+    size = 0
+    try:
+        with path.open("wb") as handle:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > MAX_FIRMWARE_BYTES:
+                    raise HTTPException(400, "That file is larger than 2 GB, which is more than an update file can be.")
+                handle.write(chunk)
+        if not size:
+            raise HTTPException(400, "The file is empty.")
+        return await core.run_in_threadpool(push_firmware, client(server), str(path), filename, size)
+    finally:
+        path.unlink(missing_ok=True)
+
+
+class FirmwareBack(BaseModel):
+    id: str
+
+
+@router.post("/api/hardware/{name}/firmware/rollback")
+def firmware_rollback(name: str, body: FirmwareBack, request: Request):
+    server = server_for(request, name)
+    need_settings(server, "Going back to earlier firmware")
+    if not re.match(r"^Previous[A-Za-z0-9_.:-]{1,150}$", body.id):
+        raise HTTPException(400, "That is not an earlier firmware version of this server.")
+    rf = client(server, timeout=60)
+    spec = {"ImageURI": f"{UPDATE_SERVICE}/FirmwareInventory/{body.id}"}
+    return job_started(rf, *exchange(rf, "POST", UPDATE_SERVICE + "/Actions/UpdateService.SimpleUpdate", json.dumps(spec).encode(), {"Content-Type": "application/json"}))
+
+
+@router.post("/api/hardware/{name}/controller/restart")
+def restart_controller(name: str, request: Request):
+    rf = client(server_for(request, name))
+    done(rf, *rf.request("POST", MANAGER + "/Actions/Manager.Reset", {"ResetType": "GracefulRestart"}))
+    _summaries.pop(name, None)
+    return {"ok": True}
+
+
+@router.post("/api/hardware/{name}/support-report")
+def support_report(name: str, request: Request):
+    """Has the controller collect its technical support report and hands the archive to the browser."""
+    server = server_for(request, name)
+    need_settings(server, "Collecting a support report")
+    rf = client(server, timeout=60)
+    status, headers, raw = lc_action(rf, "SupportAssistCollection", {"ShareType": "Local", "DataSelectorArrayIn": ["HWData", "TTYLogs"]})
+    started = job_started(rf, status, headers, raw)
+    answer = wait_task(rf, headers.get("location") or f"/redfish/v1/TaskService/Tasks/{started['job']}", 600)
+    if isinstance(answer, dict) and answer.get("TaskState") == "Exception":
+        raise HTTPException(409, "The controller could not collect the report: " + "; ".join(m.get("Message") or "" for m in answer.get("Messages") or []))
+    status, headers, raw = exchange(rf, "GET", "/redfish/v1/Dell/sacollect.zip", timeout=300)
+    if status != 200 or not raw.startswith(b"PK"):
+        raise HTTPException(502, "The controller collected the report but did not hand out the file. Fetch it from the controller's own page.")
+    filename = f"{name}-{server.get('service_tag') or 'server'}-support-{time.strftime('%Y%m%d-%H%M')}.zip"
+    return core.Response(content=raw, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+class DiagnosticsRun(BaseModel):
+    extended: bool = False
+
+
+@router.post("/api/hardware/{name}/diagnostics/run")
+def run_diagnostics(name: str, body: DiagnosticsRun, request: Request):
+    server = server_for(request, name)
+    need_settings(server, "Running diagnostics")
+    rf = client(server, timeout=60)
+    spec = {"RebootJobType": "GracefulRebootWithForcedShutdown", "RunMode": "Extended" if body.extended else "Express"}
+    return job_started(rf, *lc_action(rf, "RunePSADiagnostics", spec))
+
+
+@router.get("/api/hardware/{name}/diagnostics/result")
+def diagnostics_result(name: str, request: Request):
+    server = server_for(request, name)
+    if not settings_changes(server):
+        return {"text": "", "none": "Diagnostics are run on the controller's own page for iDRAC8."}
+    rf = client(server, timeout=60)
+    status, headers, raw = lc_action(rf, "ExportePSADiagnosticsResult", {"ShareType": "Local"})
+    if status >= 400:
+        return {"text": "", "none": rf.reason(as_json(raw))}
+    location = headers.get("location") or ""
+    if "/Tasks/" in location or "/Jobs/" in location:
+        wait_task(rf, location, 120)
+        location = "/redfish/v1/Dell/diags.txt"
+    if location.startswith("/redfish/"):
+        status, headers, raw = exchange(rf, "GET", location, timeout=120)
+    text = raw.decode("utf-8", "replace") if status == 200 else ""
+    return {"text": text[:200000], "none": "" if text else "The controller has no diagnostics result to hand out."}
+
+
+@router.get("/api/hardware/{name}/screen")
+def screen(name: str, request: Request, kind: str = "now"):
+    """A picture of what the server's own screen shows now, or showed when it last crashed."""
+    server = server_for(request, name)
+    if not settings_changes(server) or kind not in ("now", "crash"):
+        return {"png": "", "none": "This controller does not hand out pictures of the screen." if kind in ("now", "crash") else "Unknown picture."}
+    rf = client(server, timeout=40)
+    status, _headers, raw = lc_action(rf, "ExportServerScreenShot", {"FileType": "ServerScreenShot" if kind == "now" else "LastCrashScreenShot"})
+    parsed = as_json(raw) or {}
+    picture = str(parsed.get("ServerScreenShotFile") or "")
+    if status >= 400 or not picture or len(picture) > 8_000_000 or not re.match(r"^[A-Za-z0-9+/=\s]+$", picture):
+        return {"png": "", "none": rf.reason(parsed) if status >= 400 else "The controller has no such picture."}
+    return {"png": re.sub(r"\s+", "", picture), "none": ""}
 
 
 # ----------------------------------------------------------- logs, jobs ---
