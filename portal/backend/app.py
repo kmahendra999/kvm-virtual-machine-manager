@@ -4651,6 +4651,10 @@ import hardware  # noqa: E402  (the Hardware section: physical servers through t
 
 app.include_router(hardware.router)
 
+import monitor  # noqa: E402  (looks at servers and nodes in the background and keeps their history)
+
+app.include_router(monitor.router)
+
 if SPICE_DIR.is_dir():
     app.mount("/spice", StaticFiles(directory=str(SPICE_DIR)), name="spice")
 if NOVNC_DIR.is_dir():

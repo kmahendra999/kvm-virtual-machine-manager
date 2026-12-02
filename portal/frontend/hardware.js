@@ -3,7 +3,7 @@
 // defines functions, which use app.js's helpers ($, esc, api, toast, can, state, store, openDrawer, closeDrawer, made) when called.
 
 const hw = { list: null, sel: null, tab: 'dashboard', logKind: 'sel', data: {}, tabError: '', loadedAt: 0, listAt: 0, busy: false };
-const HW_TABS = [['dashboard', 'Dashboard'], ['system', 'System'], ['storage', 'Storage'], ['config', 'Configuration'], ['bios', 'BIOS'], ['maintenance', 'Maintenance'], ['idrac', 'iDRAC settings'], ['logs', 'Logs and jobs']];
+const HW_TABS = [['dashboard', 'Dashboard'], ['system', 'System'], ['history', 'History'], ['storage', 'Storage'], ['config', 'Configuration'], ['bios', 'BIOS'], ['maintenance', 'Maintenance'], ['idrac', 'iDRAC settings'], ['logs', 'Logs and jobs']];
 // While something on the Configuration or BIOS tab is edited and not yet saved, the page is not refreshed under the user.
 ['input', 'change'].forEach((kind) => document.addEventListener(kind, (event) => { if (event.target.closest && event.target.closest('#hw-root .hw-edit')) hw.dirty = true; }, true));
 const HW_POWER = {      // action -> label, and a question to ask first when it interrupts the server
@@ -34,6 +34,7 @@ async function loadHwTab() {
   try {
     if (tab === 'dashboard') hw.data.dashboard = await api(hwPath('/dashboard'));
     else if (tab === 'system') hw.data.system = await api(hwPath('/system'));
+    else if (tab === 'history') hw.data.history = await api(`/history/server/${encodeURIComponent(name)}?span=${hw.span || '24h'}`);
     else if (tab === 'storage') hw.data.storage = await api(hwPath('/storage'));
     else if (tab === 'config') { hw.data.config = await api(hwPath('/config')); hw.order = null; }
     else if (tab === 'bios') hw.data.bios = await api(hwPath('/bios'));
@@ -83,7 +84,7 @@ function drawHwServer() {
   $('#view-title').textContent = `Server ${hw.sel}`;
   $('#view-actions').innerHTML = '<button data-act="hw-list">&lsaquo; All servers</button>';
   const body = hw.tabError ? `<div class="panel empty"><p class="error" style="margin:0 0 10px">${esc(hw.tabError)}</p><button data-act="hw-reload">Try again</button></div>`
-    : hw.tab === 'dashboard' ? drawHwDashboard() : hw.tab === 'system' ? drawHwSystem() : hw.tab === 'storage' ? drawHwStorage()
+    : hw.tab === 'dashboard' ? drawHwDashboard() : hw.tab === 'system' ? drawHwSystem() : hw.tab === 'history' ? drawHwHistory() : hw.tab === 'storage' ? drawHwStorage()
       : hw.tab === 'config' ? drawHwConfig() : hw.tab === 'bios' ? drawHwBios() : hw.tab === 'maintenance' ? drawHwMaintenance() : hw.tab === 'idrac' ? drawHwIdrac() : drawHwLogs();
   $('#view').innerHTML = `<div id="hw-root">
     <div class="panel" style="margin-bottom:16px"><div class="hw-head"><div><strong class="name">${esc(server.name)}</strong>
@@ -156,6 +157,84 @@ function drawHwSystem() {
     ${hwTable('Network ports', ['Port', 'Description', 'MAC address', 'Link', 'Speed', 'Health'], s.nics.map((n) => `<tr><td>${esc(n.name)}</td><td>${esc(n.description)}</td><td class="mono">${esc(n.mac)}</td>
       <td><span class="badge ${n.link === 'LinkUp' ? 'online' : ''}">${n.link === 'LinkUp' ? 'Up' : 'Down'}</span></td><td>${n.mbps ? hwNum(n.mbps >= 1000 ? n.mbps / 1000 : n.mbps, n.mbps >= 1000 ? 'Gbit/s' : 'Mbit/s') : '-'}</td><td>${hwHealth(n.health)}</td></tr>`), 'No network port reported.')}
     ${hwTable('Installed firmware', ['Component', 'Version'], s.firmware.map((f) => `<tr><td>${esc(f.name)}</td><td class="mono">${esc(f.version)}</td></tr>`), 'No firmware reported.')}`;
+}
+
+// ---------------------------------------------------------------- history ---
+// Line charts of what the portal measured over time. One measure per chart, one axis; colours name the series only and
+// every series is also named in the legend with its latest value, so nothing depends on colour alone.
+const HW_SERIES_COLORS = ['#2a78d6', '#eb6834', '#1baf7a', '#eda100'];
+const HW_SPANS = [['6h', 'Last 6 hours'], ['24h', 'Last 24 hours'], ['7d', 'Last 7 days'], ['30d', 'Last 30 days'], ['90d', 'Last 90 days']];
+const hwCharts = {};      // what each chart on the page shows, for the pointer read-out
+
+function hwChart(id, title, unit, series, since, until) {
+  series = series.filter((s) => s.points.length);
+  if (!series.length) return `<div class="panel box" style="margin-bottom:20px"><div class="box-head"><h2>${esc(title)}</h2></div><div class="box-body muted">Nothing was measured for this in the chosen time.</div></div>`;
+  const W = 760, H = 230, left = 56, right = 14, top = 12, bottom = 28;
+  const values = series.flatMap((s) => s.points.map((p) => p[1]));
+  let low = Math.min(...values), high = Math.max(...values);
+  if (low === high) { low -= 1; high += 1; }
+  const pad = (high - low) * 0.1;
+  low = low >= 0 ? Math.max(0, low - pad) : low - pad;      // a measure that is never negative keeps its axis at or above zero
+  high += pad;
+  const x = (t) => left + ((t - since) / Math.max(1, until - since)) * (W - left - right);
+  const y = (v) => top + (1 - (v - low) / (high - low)) * (H - top - bottom);
+  const days = (until - since) > 2 * 86400;
+  const stamp = (t) => { const d = new Date(t * 1000); return days ? d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) : d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }); };
+  const round = (v) => (Math.abs(v) >= 100 && high - low >= 4 ? Math.round(v) : Math.round(v * 10) / 10);
+  const yTicks = [0, 1, 2, 3].map((i) => low + ((high - low) * i) / 3);
+  const xTicks = [0, 1, 2, 3, 4].map((i) => since + ((until - since) * i) / 4);
+  hwCharts[id] = { series, unit, since, until, left, right, W };
+  return `<div class="panel box hw-chart" style="margin-bottom:20px" data-chart="${id}"><div class="box-head"><h2>${esc(title)}</h2></div><div class="box-body" style="position:relative">
+    ${series.length > 1 || series[0].name !== title ? `<div class="hw-legend">${series.map((s, i) => `<span><i style="background:${HW_SERIES_COLORS[i]}"></i>${esc(s.name)} <strong>${round(s.points[s.points.length - 1][1])} ${esc(unit)}</strong></span>`).join('')}</div>`
+      : `<div class="hw-legend"><span>Latest <strong>${round(series[0].points[series[0].points.length - 1][1])} ${esc(unit)}</strong></span></div>`}
+    <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(title)} over time, in ${esc(unit)}" style="width:100%;max-width:980px;height:auto;display:block">
+      ${yTicks.map((v) => `<line x1="${left}" x2="${W - right}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)" stroke-width="1"/><text x="${left - 8}" y="${y(v) + 4}" text-anchor="end" font-size="11" fill="var(--muted)">${round(v)}</text>`).join('')}
+      ${xTicks.map((t, i) => `<text x="${x(t)}" y="${H - 8}" text-anchor="${i === 0 ? 'start' : i === 4 ? 'end' : 'middle'}" font-size="11" fill="var(--muted)">${esc(stamp(t))}</text>`).join('')}
+      ${series.map((s, i) => `<polyline fill="none" stroke="${HW_SERIES_COLORS[i]}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke" points="${s.points.map((p) => `${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`).join(' ')}"/>`).join('')}
+      ${series.map((s, i) => (s.points.length <= 2 ? s.points.map((p) => `<circle cx="${x(p[0]).toFixed(1)}" cy="${y(p[1]).toFixed(1)}" r="4" fill="${HW_SERIES_COLORS[i]}" stroke="var(--panel)" stroke-width="2"/>`).join('') : '')).join('')}
+      <line class="hw-cross" x1="0" x2="0" y1="${top}" y2="${H - bottom}" stroke="var(--muted)" stroke-width="1" visibility="hidden" vector-effect="non-scaling-stroke"/>
+    </svg><div class="hw-tip" hidden></div>
+    <details style="margin-top:8px"><summary class="muted">Show the numbers</summary><div class="table-wrap"><table><thead><tr><th>Time</th>${series.map((s) => `<th>${esc(s.name)} (${esc(unit)})</th>`).join('')}</tr></thead><tbody>
+      ${series[0].points.slice(-40).reverse().map((p) => `<tr><td class="nowrap">${new Date(p[0] * 1000).toLocaleString()}</td>${series.map((s) => { const hit = s.points.find((q) => q[0] === p[0]); return `<td>${hit ? round(hit[1]) : '-'}</td>`; }).join('')}</tr>`).join('')}</tbody></table></div></details>
+  </div></div>`;
+}
+
+// The read-out under the pointer: a vertical line and the value of every series at that time.
+document.addEventListener('mousemove', (event) => {
+  const box = event.target.closest && event.target.closest('.hw-chart');
+  document.querySelectorAll('.hw-chart').forEach((other) => { if (other !== box) { other.querySelector('.hw-tip').hidden = true; other.querySelector('.hw-cross').setAttribute('visibility', 'hidden'); } });
+  const chart = box && hwCharts[box.dataset.chart], svg = box && box.querySelector('svg');
+  if (!chart || !svg) return;
+  const area = svg.getBoundingClientRect(), tip = box.querySelector('.hw-tip'), cross = box.querySelector('.hw-cross');
+  const inside = (event.clientX - area.left) / area.width * chart.W;
+  if (event.clientY < area.top || event.clientY > area.bottom || inside < chart.left || inside > chart.W - chart.right) { tip.hidden = true; cross.setAttribute('visibility', 'hidden'); return; }
+  const time = chart.since + ((inside - chart.left) / (chart.W - chart.left - chart.right)) * (chart.until - chart.since);
+  const near = (points) => points.reduce((best, p) => (Math.abs(p[0] - time) < Math.abs(best[0] - time) ? p : best), points[0]);
+  const at = near(chart.series[0].points);
+  const px = chart.left + ((at[0] - chart.since) / Math.max(1, chart.until - chart.since)) * (chart.W - chart.left - chart.right);
+  cross.setAttribute('x1', px); cross.setAttribute('x2', px); cross.setAttribute('visibility', 'visible');
+  tip.innerHTML = `<strong>${new Date(at[0] * 1000).toLocaleString()}</strong>${chart.series.map((s, i) => { const p = near(s.points); return `<div><i style="background:${HW_SERIES_COLORS[i]}"></i>${esc(s.name)}: <strong>${Math.round(p[1] * 10) / 10} ${esc(chart.unit)}</strong>${p[2] !== p[3] ? ` <span class="muted">(${Math.round(p[2])} to ${Math.round(p[3])})</span>` : ''}</div>`; }).join('')}`;
+  tip.hidden = false;
+  const leftPx = (px / chart.W) * area.width;
+  tip.style.left = `${Math.min(Math.max(8, leftPx + 14), area.width - 230)}px`;
+});
+
+function drawHwHistory() {
+  const h = hw.data.history;
+  if (!h) return '<div class="panel empty">Loading...</div>';
+  const m = h.metrics;
+  const pick = (name) => m[name] || [];
+  const temps = Object.keys(m).filter((k) => k.startsWith('temp.')).sort((a, b) => (a.includes('Inlet') ? -1 : b.includes('Inlet') ? 1 : a.localeCompare(b)));
+  const looks = pick('reachable');
+  const reached = looks.length ? Math.round((looks.reduce((t, p) => t + p[1], 0) / looks.length) * 1000) / 10 : null;
+  const minutes = Math.round(h.interval / 60);
+  return `<div class="toolbar" style="margin-top:0"><select data-hw-span aria-label="Time range" style="width:auto">${HW_SPANS.map(([key, label]) => `<option value="${key}" ${key === (hw.span || '24h') ? 'selected' : ''}>${label}</option>`).join('')}</select>
+      <span class="spacer"></span><span class="muted" style="align-self:center">${reached === null ? '' : `Controller answered ${reached}% of the looks · `}measured every ${minutes < 1 ? `${h.interval} seconds` : minutes === 1 ? 'minute' : `${minutes} minutes`}, kept ${h.keep_days} days</span></div>
+    ${!Object.keys(m).length ? `<div class="panel empty">Nothing has been measured for this server in the chosen time yet.<br><span class="muted">The portal looks at every server every ${minutes < 1 ? `${h.interval} seconds` : `${minutes} minute${minutes === 1 ? '' : 's'}`}. History starts when a server is added.</span></div>` : `
+    ${hwChart('power', 'Power draw', 'W', [{ name: 'Power draw', points: pick('power.watts') }], h.since, h.until)}
+    ${hwChart('temps', 'Temperatures', '°C', temps.slice(0, 4).map((k) => ({ name: k.slice(5).replace(/^System Board /, '').replace(/ Temp$/, ''), points: m[k] })), h.since, h.until)}
+    ${temps.length > 4 ? `<p class="hint">Showing 4 of the ${temps.length} temperature sensors that are recorded.</p>` : ''}
+    ${hwChart('fans', 'Fan speed', 'RPM', [{ name: 'Average', points: pick('fan.average_rpm') }, { name: 'Slowest fan', points: pick('fan.lowest_rpm') }, { name: 'Fastest fan', points: pick('fan.highest_rpm') }], h.since, h.until)}`}`;
 }
 
 const hwSize = (gb) => (gb >= 1024 ? `${(gb / 1024).toFixed(gb % 1024 ? 2 : 0)} TB` : `${gb} GB`);
@@ -413,7 +492,8 @@ function drawHwLogs() {
   const kinds = [['sel', 'System event log'], ['lifecycle', 'Lifecycle log'], ['jobs', 'Job queue']];
   const data = hw.data[hw.logKind];
   const picker = `<div class="toolbar" style="margin-top:0">${kinds.map(([key, label]) => `<button class="${key === hw.logKind ? 'primary' : ''}" data-act="hw-log" data-id="${key}">${label}</button>`).join('')}
-    <span class="spacer"></span>${hw.logKind === 'sel' ? '<button class="danger" data-act="hw-clear-sel" data-perm="hardware.manage">Clear this log</button>' : ''}</div>`;
+    <span class="spacer"></span>${hw.logKind === 'jobs' ? '' : '<button data-act="hw-log-download">Download this log</button>'}
+    ${hw.logKind === 'sel' ? '<button class="danger" data-act="hw-clear-sel" data-perm="hardware.manage">Clear this log</button>' : ''}</div>`;
   if (!data) return picker + '<div class="panel empty">Loading...</div>';
   if (hw.logKind === 'jobs') {
     const badge = { pending: 'creating', running: 'creating', completed: 'done', failed: 'failed' };
@@ -589,6 +669,18 @@ async function hwAction(act, el) {
       case 'hw-bios-discard':
         if (!confirm(`Discard the BIOS changes of ${hw.sel} that are waiting for a restart? A waiting boot order change is discarded too.`)) break;
         await api(hwPath('/bios/pending'), { method: 'DELETE' }); toast('The waiting changes were discarded.'); hw.dirty = false; await loadHwTab(); break;
+      case 'hw-goto': hw.sel = name; hw.tab = 'dashboard'; hw.data = {}; hw.tabError = ''; hw.loadedAt = Date.now(); hw.dirty = false;
+        if (location.hash === '#hardware') { renderHardware(); await loadHwTab(); } else location.hash = '#hardware';
+        break;
+      case 'hw-log-download': {
+        el.disabled = true;
+        try {
+          const res = await hwRaw(hwPath(`/logs/${hw.logKind}/download`), {});
+          const named = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '');
+          hwSaveBlob(named ? named[1] : `${hw.sel}-${hw.logKind}.csv`, await res.blob()); toast('Log saved as a CSV file.');
+        } finally { el.disabled = false; }
+        break;
+      }
       case 'hw-set-save': {
         const now = Object.fromEntries(hw.data.idrac.groups.flatMap((g) => g.fields).map((x) => [x.name, x.value]));
         const changed = {};

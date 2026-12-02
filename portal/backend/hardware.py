@@ -246,7 +246,10 @@ def summary(name: str, server: dict, fresh: bool = False) -> dict:
 
 
 def public(name: str, server: dict) -> dict:
-    return {"name": name, **{key: server.get(key) or "" for key in ("host", "user", "region", "node", "model", "service_tag", "controller", "firmware", "generation", "created", "created_by")}}
+    out = {"name": name, **{key: server.get(key) or "" for key in ("host", "user", "region", "node", "model", "service_tag", "controller", "firmware", "generation", "created", "created_by")}}
+    if out["node"] and out["node"] not in [n["name"] for n in core.load_nodes()]:
+        out["node"] = ""                       # the node was removed from the portal: the link no longer points anywhere
+    return out
 
 
 # ------------------------------------------------------- list, add, edit ---
@@ -295,6 +298,13 @@ def check_placement(region: str, node: str, user: dict):
         raise HTTPException(400, f"There is no KVM node named '{node}'.")
 
 
+def check_node_free(node: str, name: str):
+    """A KVM node runs on one physical server: it can be linked to only one."""
+    other = next((other for other, s in load_servers().items() if node and s.get("node") == node and other != name), None)
+    if other:
+        raise HTTPException(409, f"The KVM node '{node}' is already linked to the server '{other}'. Unlink it there first.")
+
+
 def sign_in_check(rf: Redfish) -> dict:
     try:
         return identity(rf)
@@ -320,6 +330,7 @@ def add_server(body: ServerSpec, request: Request):
         raise HTTPException(400, "Name: lowercase letters, digits and '-', at most 30 characters.")
     host, user = check_address(body.host, body.user)
     check_placement(body.region, body.node, request.state.user)
+    check_node_free(body.node, body.name)
     found = sign_in_check(Redfish(host, user, body.password, body.fingerprint or None))
     with core._data_lock:
         servers = load_servers()
@@ -339,6 +350,7 @@ def change_server(name: str, body: ServerChange, request: Request):
     region = body.region if body.region is not None else server.get("region") or core.DEFAULT_REGION
     node = body.node if body.node is not None else server.get("node") or ""
     check_placement(region, node, request.state.user)
+    check_node_free(node, name)
     host, user = check_address(body.host or server["host"], body.user or server["user"])
     password = body.password or server["password"]
     changed = (host, user, password) != (server["host"], server["user"], server["password"]) or body.accept_certificate
@@ -1362,6 +1374,37 @@ def logs(name: str, kind: str, request: Request):
     if found is None:
         raise HTTPException(502, "This controller did not hand out that log.")
     return {"entries": log_entries(found, 500), "total": found.get("Members@odata.count") or len(members(found))}
+
+
+def read_log(rf: Redfish, kind: str):
+    if kind == "sel":
+        return read_sel(rf)
+    if kind == "lifecycle":
+        return rf.first(MANAGER + "/LogServices/Lclog/Entries" + EXPAND, MANAGER + "/Logs/Lclog" + EXPAND)
+    raise HTTPException(404, "There is no such log.")
+
+
+def log_csv(entries: list) -> str:
+    """Log entries as a CSV file that opens in a spreadsheet: time, severity, message id, description."""
+    import csv
+    import io
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\r\n")
+    writer.writerow(["Time", "Severity", "Message ID", "Description"])
+    for e in entries:
+        text = e["message"]
+        writer.writerow([e["time"], e["severity"], e["message_id"], ("'" + text) if text[:1] in "=+-@" else text])      # a spreadsheet must not read a log line as a formula
+    return out.getvalue()
+
+
+@router.get("/api/hardware/{name}/logs/{kind}/download")
+def download_log(name: str, kind: str, request: Request):
+    server = server_for(request, name)
+    found = read_log(client(server, timeout=60), kind)
+    if found is None:
+        raise HTTPException(502, "This controller did not hand out that log.")
+    filename = f"{name}-{server.get('service_tag') or 'server'}-{'event-log' if kind == 'sel' else 'lifecycle-log'}-{time.strftime('%Y%m%d-%H%M')}.csv"
+    return core.Response(content="﻿" + log_csv(log_entries(found, 100000)), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
 @router.post("/api/hardware/{name}/logs/sel/clear")

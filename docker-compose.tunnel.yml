@@ -1,0 +1,21 @@
+# A public link to the portal through Cloudflare, for sharing it with someone outside your network.
+# It is a Cloudflare "quick tunnel": no account, no domain, and no port opened on your router. Cloudflare gives it a
+# random https://....trycloudflare.com address.
+#
+#   Start:            docker compose -f docker-compose.yml -f docker-compose.tunnel.yml up -d tunnel
+#   Show the address: docker logs kvm-tunnel 2>&1 | findstr trycloudflare.com          (Linux: ... | grep trycloudflare.com)
+#   Stop (link dies): docker compose -f docker-compose.yml -f docker-compose.tunnel.yml rm -sf tunnel
+#
+# Things to know:
+#   - The address CHANGES every time the tunnel restarts, also after the machine restarts. It comes back by itself,
+#     but under a new address: run the "show the address" line again. A fixed address needs your own domain in Cloudflare.
+#   - Anyone who has the address reaches the portal's sign-in page. Only the portal's user names and passwords protect it,
+#     so use strong passwords and stop the tunnel when it is not needed.
+services:
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    container_name: kvm-tunnel
+    command: tunnel --no-autoupdate --url http://portal:8080
+    restart: unless-stopped
+    depends_on:
+      - portal

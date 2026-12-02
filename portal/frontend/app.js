@@ -298,6 +298,13 @@ function render() {
   const tenantOptions = '<option value="">All tenants</option>' + (state.tenants || []).map((t) => `<option value="${esc(t.name)}">${esc(t.name)}</option>`).join('');
   if (tenantPicker.dataset.options !== tenantOptions) { tenantPicker.innerHTML = tenantOptions; tenantPicker.dataset.options = tenantOptions; }
   tenantPicker.value = state.tenant || '';
+  // Physical servers belong to a region only: on the Hardware pages the Node and Tenant pickers do not apply and are greyed out.
+  const hardwarePage = state.view === 'hardware';
+  [nodePicker, tenantPicker].forEach((pick) => {
+    if (pick.disabled !== hardwarePage) pick.disabled = hardwarePage;
+    pick.closest('label').classList.toggle('off', hardwarePage);
+    pick.closest('label').title = hardwarePage ? 'Not used on the Hardware pages: physical servers are grouped by region only.' : '';
+  });
   renderJobs();
   const views = { dashboard: renderDashboard, instances: renderInstances, images: renderImages, nodes: renderNodes, networks: renderNetworks,
     groups: renderGroups, directories: renderDirectories, hardware: renderHardware, regions: renderRegions, tenants: renderTenants, users: renderUsers, roles: renderRoles, keys: renderKeys, scripts: renderScripts, storage: renderStorage, security: renderSecurity, portalkey: renderPortalKey, activity: renderActivity, branding: renderBranding, launch: renderLaunch };
@@ -524,6 +531,21 @@ function nodeCapacityCard(online, sum) {
 const netKind = (net) => (net.mode === 'nat' ? 'NAT (internet access)'
   : net.mode === 'bridge' ? `VLAN${net.vlan ? ' ' + net.vlan : ''}${net.trunk ? ' on ' + esc(net.trunk) : net.vlan ? '' : ' (bridge)'}` : esc(net.mode));
 
+// The physical server a node runs on, from the Hardware section: its health and power, and a way to link or unlink it.
+function nodeHardware(n) {
+  const list = hw.list || [];
+  const server = list.find((s) => s.node === n.name);
+  const free = list.filter((s) => !s.node || s.node === n.name);
+  return `<h3>Physical server</h3>
+    ${server ? `<div class="gpu"><div><button class="link" data-act="hw-goto" data-name="${esc(server.name)}"><strong>${esc(server.name)}</strong></button><br>
+        <span class="muted">${esc([server.model, server.service_tag, server.controller].filter(Boolean).join(' · '))}</span></div>
+      <span>${server.online ? `${hwHealth(server.health)} ${hwPowerBadge(server.power)}` : '<span class="badge offline">controller not reachable</span>'}</span></div>` : ''}
+    ${can('hardware.manage') ? `<select data-node-hardware="${esc(n.name)}" aria-label="Physical server of ${esc(n.name)}">
+        <option value="">${server ? 'Unlink from this server' : 'Not linked to a server in Hardware'}</option>
+        ${free.map((s) => `<option value="${esc(s.name)}" ${server && s.name === server.name ? 'selected' : ''}>${esc(s.name)} (${esc(s.model)})</option>`).join('')}</select>`
+      : server ? '' : '<span class="muted">Not linked to a server in Hardware.</span>'}`;
+}
+
 function renderNodes() {
   $('#view-title').textContent = 'Nodes';
   $('#view-actions').innerHTML = '<button class="primary" data-act="add-node">Add node</button>';
@@ -549,6 +571,7 @@ function renderNodes() {
           <span class="badge ${net.active ? 'active' : ''}">${net.active ? 'active' : 'inactive'}</span></div>`).join('')
           || '<span class="muted">Loading...</span>'}
         <div class="toolbar"><a href="#networks">Manage VLANs and IP pools</a></div>` : ''}
+      ${can('hardware.view') ? nodeHardware(n) : ''}
       <h3>Region</h3>
       <select data-node-region="${esc(n.name)}" aria-label="Region of ${esc(n.name)}">${(state.regions || []).map((r) => `<option ${r.name === n.region ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select>
       ${n.local ? '' : `<div class="toolbar"><button class="small danger" data-act="remove-node" data-name="${esc(n.name)}">Remove from portal</button></div>`}
@@ -1856,8 +1879,9 @@ function showUserForm(mode) {
 // Adding a node, in steps: 1 connect to the server, 2 see what is on it and name it, 3 choose tenants for its instances.
 async function showAddNode() {
   store.nw = { step: 1, host: '', user: 'kvmadmin', pass: '', name: '', region: state.region || 'default', newRegion: '', tenant: state.tenant || 'default', newTenant: '', found: null, key: null, error: '', done: null,
-    useDefault: true, disks: [], defStorage: 'default', imgStorage: 'default' };       // disks: the server's own storage disks, each { name, path, vms, images }
+    useDefault: true, disks: [], defStorage: 'default', imgStorage: 'default', hardware: '' };       // disks: the server's own storage disks, each { name, path, vms, images }
   try { store.nw.key = (await api('/pubkey')).key; } catch (err) { /* optional */ }
+  if (can('hardware.view')) await loadHardware();      // so the wizard can offer the physical servers to link the node to
   drawAddNode();
 }
 function nodeTable(title, rows, head, cells, empty) {
@@ -1905,6 +1929,10 @@ function drawAddNode() {
           <div class="hint">Lower-case letters, digits and dashes.</div></label>
         <label class="field"><span>Region</span><select data-bind="nw.region">${regions.map((r) => `<option ${r.name === nw.region ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select></label></div>
       <label class="field"><span>Or put it in a new region (optional)</span><input data-bind="nw.newRegion" value="${esc(nw.newRegion)}" placeholder="name of the new region" maxlength="30" autocomplete="off" spellcheck="false"></label>
+      ${can('hardware.manage') ? `<label class="field"><span>Physical server this node runs on (optional)</span><select data-bind="nw.hardware">
+          <option value="">Not linked to a server in Hardware</option>
+          ${(hw.list || []).filter((s) => !s.node).map((s) => `<option value="${esc(s.name)}" ${s.name === nw.hardware ? 'selected' : ''}>${esc(s.name)} (${esc([s.model, s.service_tag].filter(Boolean).join(', '))})</option>`).join('')}</select>
+        <div class="hint">${(hw.list || []).some((s) => !s.node) ? 'Pick the server from Hardware to link them: the node then shows that server\'s health and power, and the server shows this node.' : 'No free server in Hardware. Add the server under Hardware, Servers first, or link it later on the Nodes page.'}</div></label>` : ''}
       ${nodeTable('Instances found', f.instances, ['Name', 'State', 'Size', 'System', 'Disks', 'Networks'],
         (i) => [`<span class="name">${esc(i.name)}</span>`, `<span class="badge ${i.state === 'running' ? 'running' : ''}">${esc(i.state)}</span>`, `${i.vcpus} vCPU, ${gb(i.memory_mb)} GB`, esc(i.os),
           `${i.disks} (${i.disk_gb} GB)<br><span class="muted mono">${esc(i.folder)}</span>`, esc(i.networks.join(', ') || 'none')], 'No instances on this server.')}
@@ -2024,6 +2052,10 @@ async function addNodeStep(act, button) {
       const made = await api('/nodes', { method: 'POST', body: { name: nw.name.trim(), host: nw.found.host, user: nw.found.user, region,
         default_tenant: nw.found.instances.length ? tenant : null, tenants: nw.per || {}, ...storage } });
       nw.done = made;
+      if (nw.hardware) {      // link the node to the physical server that was picked
+        try { await api('/hardware/' + encodeURIComponent(nw.hardware), { method: 'PUT', body: { node: made.name } }); await loadHardware(); }
+        catch (err) { toast(`The node was added, but linking it to ${nw.hardware} failed: ${err.message}`, true); }
+      }
       toast(`Node ${made.name} added.`);
       refresh();
     }
@@ -2360,6 +2392,17 @@ document.addEventListener('click', async (event) => {
 document.addEventListener('change', async (event) => {
   const el = event.target;
   if (el.dataset.hwPower !== undefined) { hwPower(el); return; }
+  if (el.dataset.hwSpan !== undefined) { hw.span = el.value; el.blur(); loadHwTab(); return; }
+  if (el.dataset.nodeHardware) {      // on the Nodes page: link the node to a physical server, or unlink it
+    const nodeName = el.dataset.nodeHardware, before = (hw.list || []).find((s) => s.node === nodeName);
+    try {
+      if (before && before.name !== el.value) await api('/hardware/' + encodeURIComponent(before.name), { method: 'PUT', body: { node: '' } });
+      if (el.value) await api('/hardware/' + encodeURIComponent(el.value), { method: 'PUT', body: { node: nodeName } });
+      toast(el.value ? `${nodeName} is linked to ${el.value}.` : `${nodeName} is no longer linked to a server.`);
+    } catch (err) { toast(err.message, true); }
+    await loadHardware(); render();
+    return;
+  }
   if (el.dataset.hwRedraw !== undefined || el.dataset.hwDrive !== undefined) { hwVolumeRedraw(); return; }
   if (el.id === 'region-select' || el.id === 'node-select') {
     if (el.id === 'region-select') state.region = el.value; else state.node = el.value;
@@ -2524,7 +2567,7 @@ function loadView() {
   if (view === 'hardware') return loadHardware().then(again);
   if (view === 'images') return loadNodeImages();
   if (view === 'networks') return loadNetworks();
-  if (view === 'nodes') return loadNetworks().then(again);
+  if (view === 'nodes') return Promise.all([loadNetworks(), can('hardware.view') ? loadHardware() : null]).then(again);
   if (view === 'users') return loadUsers();
   if (view === 'dashboard') return Promise.all([loadKeys(), loadGroups(), loadPools()]).then(again);
   if (view === 'roles') return loadRoles();

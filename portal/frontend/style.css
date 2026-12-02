@@ -126,6 +126,12 @@ tr.clickable:hover .name { text-decoration: underline; }
 .overlay { position: fixed; inset: 0; background: rgba(8, 12, 22, .55); display: flex; justify-content: flex-end; z-index: 10; }
 .overlay[hidden] { display: none; }
 .drawer { width: min(620px, 100%); height: 100%; background: var(--panel); display: flex; flex-direction: column; box-shadow: var(--shadow); }
+.hw-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-bottom: 8px; font-size: 13px; color: var(--muted); }
+.hw-legend strong, .hw-tip strong { color: var(--text); }
+.hw-legend i, .hw-tip i { display: inline-block; width: 12px; height: 3px; border-radius: 2px; margin-right: 6px; vertical-align: middle; }
+.hw-tip { position: absolute; top: 44px; z-index: 2; min-width: 190px; padding: 8px 10px; font-size: 12.5px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: var(--shadow); pointer-events: none; }
+.region-pick.off { opacity: .4; }
+.region-pick.off select { cursor: not-allowed; }
 /* Hardware section */
 .hw-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; padding: 14px 16px 10px; }
 .hw-head .name { font-size: 16px; margin-right: 10px; }
