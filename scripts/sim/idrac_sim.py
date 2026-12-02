@@ -334,8 +334,15 @@ def resources() -> dict:
     else:
         system["LocationIndicatorActive"] = state["led"]
     out[systems] = system
+    # Pretend faults (set through /sim/fault): a part that is not healthy, which also makes the whole server unhealthy.
+    faults = state.get("faults") or {}
+    for part, level in faults.items():
+        if part in FAULT_PARTS:
+            system["Oem"]["Dell"]["DellSystem"][FAULT_PARTS[part]] = level
+    worst = "Critical" if "Critical" in faults.values() else "Warning" if "Warning" in faults.values() else "OK"
+    system["Status"].update(Health=worst, HealthRollup=worst)
 
-    cpus = {"CPU.Socket.%d" % n: {"Id": "CPU.Socket.%d" % n, "Name": "CPU %d" % n, "Socket": "CPU.Socket.%d" % n, "Model": CPU, "Manufacturer": "AMD" if "AMD" in CPU else "Intel",
+    cpus ={"CPU.Socket.%d" % n: {"Id": "CPU.Socket.%d" % n, "Name": "CPU %d" % n, "Socket": "CPU.Socket.%d" % n, "Model": CPU, "Manufacturer": "AMD" if "AMD" in CPU else "Intel",
                                   "TotalCores": CORES, "TotalThreads": CORES * 2, "MaxSpeedMHz": 4000, "ProcessorType": "CPU", "Status": status()} for n in range(1, SOCKETS + 1)}
     out[systems + "/Processors"] = collection(systems + "/Processors", cpus)
     slots = ["A%d" % n for n in range(1, DIMMS // 2 + 1)] + ["B%d" % n for n in range(1, DIMMS // 2 + 1)]
@@ -351,7 +358,7 @@ def resources() -> dict:
                     "SKU": TAG, "SerialNumber": system["SerialNumber"], "PartNumber": system["PartNumber"], "AssetTag": state["asset_tag"], "PowerState": state["power"],
                     "IndicatorLED": "Blinking" if state["led"] else "Lit", "Status": {"Health": "OK", "HealthRollup": "OK", "State": "Enabled"},
                     "Thermal": ref(chassis + "/Thermal"), "Power": ref(chassis + "/Power")}
-    inlet = 22 + int(load * 6)
+    inlet = state.get("inlet") or 22 + int(load * 6)
     temps = [("System Board Inlet Temp", inlet, 3, 43, 47), ("System Board Exhaust Temp", inlet + 14 if on else inlet, 3, 75, 80)] + \
             [("CPU%d Temp" % n, 38 + int(load * 40) if on else None, 3, 90, 95) for n in range(1, SOCKETS + 1)]
     out[chassis + "/Thermal"] = {
@@ -838,6 +845,30 @@ async def change_account(number: str, request: Request):
             account.update(password="", role="None", enabled=False)
         log("The account in place %s was changed." % number, message_id="USR0034", sel=False)
     return JSONResponse({"@Message.ExtendedInfo": [{"Message": "Successfully Completed Request", "MessageId": "Base.1.12.Success"}]})
+
+
+FAULT_PARTS = {"Processors": "CPURollupStatus", "Memory": "SysMemPrimaryStatus", "Storage": "StorageRollupStatus", "Fans": "FanRollupStatus", "Power supplies": "PSRollupStatus",
+               "Temperatures": "TempRollupStatus", "Voltages": "VoltRollupStatus", "Batteries": "BatteryRollupStatus", "Intrusion": "IntrusionRollupStatus"}
+
+
+@app.post("/sim/fault")
+async def pretend_fault(request: Request):
+    """Not part of a real controller: makes the simulated server report a fault, to try alerts and the health pages.
+    {"part": "Fans", "health": "Critical"} sets a part to OK, Warning or Critical; {"inlet": 41} fixes the inlet temperature (null: back to normal)."""
+    body = await request.json()
+    with lock:
+        if "part" in body:
+            if body["part"] not in FAULT_PARTS or body.get("health") not in ("OK", "Warning", "Critical"):
+                return error(400, "Give a part (%s) and a health of OK, Warning or Critical." % ", ".join(FAULT_PARTS), "Base.1.12.PropertyValueNotInList")
+            faults = state.setdefault("faults", {})
+            if body["health"] == "OK":
+                faults.pop(body["part"], None)
+            else:
+                faults[body["part"]] = body["health"]
+                log("%s: a %s condition was detected." % (body["part"], body["health"].lower()), body["health"], "SIM0001")
+        if "inlet" in body:
+            state["inlet"] = body["inlet"] if isinstance(body["inlet"], (int, float)) else None
+        return JSONResponse({"faults": state.get("faults") or {}, "inlet": state.get("inlet")})
 
 
 LC_SERVICE = MANAGER + "/Oem/Dell/DellLCService/Actions/DellLCService."

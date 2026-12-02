@@ -669,6 +669,20 @@ async function hwAction(act, el) {
       case 'hw-bios-discard':
         if (!confirm(`Discard the BIOS changes of ${hw.sel} that are waiting for a restart? A waiting boot order change is discarded too.`)) break;
         await api(hwPath('/bios/pending'), { method: 'DELETE' }); toast('The waiting changes were discarded.'); hw.dirty = false; await loadHwTab(); break;
+      case 'hw-node-history': {      // from the Nodes page: what the monitor measured on a KVM node
+        const span = el.dataset.kind || '24h';
+        const h = await api(`/history/node/${encodeURIComponent(name)}?span=${span}`);
+        const m = h.metrics, gbs = (m['memory.used_mb'] || []).map((p) => [p[0], p[1] / 1024, p[2] / 1024, p[3] / 1024]);
+        const reach = m.reachable || [];
+        openDrawer(`History of ${name}`, `<div class="toolbar" style="margin-top:0">${HW_SPANS.map(([key, label]) => `<button class="small ${key === span ? 'primary' : ''}" data-act="hw-node-history" data-name="${esc(name)}" data-kind="${key}">${label.replace('Last ', '')}</button>`).join('')}</div>
+          ${!Object.keys(m).length ? '<p class="muted">Nothing has been measured for this node in the chosen time yet.</p>' : `
+          <p class="muted">${reach.length ? `The node answered ${Math.round((reach.reduce((t, p) => t + p[1], 0) / reach.length) * 1000) / 10}% of the looks. ` : ''}Measured every ${Math.max(1, Math.round(h.interval / 60))} minutes.</p>
+          ${hwChart('node-mem', 'Memory in use', 'GB', [{ name: 'Memory in use', points: gbs }], h.since, h.until)}
+          ${hwChart('node-cpu', 'vCPUs given to instances', 'vCPUs', [{ name: 'vCPUs given to instances', points: m['vcpus.allocated'] || [] }], h.since, h.until)}
+          ${hwChart('node-vms', 'Instances', 'instances', [{ name: 'Running', points: m['instances.running'] || [] }, { name: 'All', points: m['instances.total'] || [] }], h.since, h.until)}
+          ${hwChart('node-disk', 'Storage in use', 'GB', [{ name: 'Storage in use', points: m['storage.used_gb'] || [] }], h.since, h.until)}`}`);
+        break;
+      }
       case 'hw-goto': hw.sel = name; hw.tab = 'dashboard'; hw.data = {}; hw.tabError = ''; hw.loadedAt = Date.now(); hw.dirty = false;
         if (location.hash === '#hardware') { renderHardware(); await loadHwTab(); } else location.hash = '#hardware';
         break;

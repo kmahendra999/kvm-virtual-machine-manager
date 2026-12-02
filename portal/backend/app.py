@@ -4655,6 +4655,10 @@ import monitor  # noqa: E402  (looks at servers and nodes in the background and 
 
 app.include_router(monitor.router)
 
+import alerts  # noqa: E402  (alert rules and notification channels; evaluated after every look of the monitor)
+
+app.include_router(alerts.router)
+
 if SPICE_DIR.is_dir():
     app.mount("/spice", StaticFiles(directory=str(SPICE_DIR)), name="spice")
 if NOVNC_DIR.is_dir():

@@ -307,7 +307,7 @@ function render() {
   });
   renderJobs();
   const views = { dashboard: renderDashboard, instances: renderInstances, images: renderImages, nodes: renderNodes, networks: renderNetworks,
-    groups: renderGroups, directories: renderDirectories, hardware: renderHardware, regions: renderRegions, tenants: renderTenants, users: renderUsers, roles: renderRoles, keys: renderKeys, scripts: renderScripts, storage: renderStorage, security: renderSecurity, portalkey: renderPortalKey, activity: renderActivity, branding: renderBranding, launch: renderLaunch };
+    groups: renderGroups, directories: renderDirectories, hardware: renderHardware, alerts: renderAlerts, regions: renderRegions, tenants: renderTenants, users: renderUsers, roles: renderRoles, keys: renderKeys, scripts: renderScripts, storage: renderStorage, security: renderSecurity, portalkey: renderPortalKey, activity: renderActivity, branding: renderBranding, launch: renderLaunch };
   views[state.view]();
   if (!['launch', 'dashboard'].includes(state.view)) $('#view-actions').insertAdjacentHTML('afterbegin', '<button data-act="page-refresh" title="Fetch this page\'s data again">&#8635; Refresh</button>');
 }
@@ -572,6 +572,7 @@ function renderNodes() {
           || '<span class="muted">Loading...</span>'}
         <div class="toolbar"><a href="#networks">Manage VLANs and IP pools</a></div>` : ''}
       ${can('hardware.view') ? nodeHardware(n) : ''}
+      <div class="toolbar"><button class="small" data-act="hw-node-history" data-name="${esc(n.name)}">Show history</button></div>
       <h3>Region</h3>
       <select data-node-region="${esc(n.name)}" aria-label="Region of ${esc(n.name)}">${(state.regions || []).map((r) => `<option ${r.name === n.region ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select>
       ${n.local ? '' : `<div class="toolbar"><button class="small danger" data-act="remove-node" data-name="${esc(n.name)}">Remove from portal</button></div>`}
@@ -2099,6 +2100,7 @@ document.addEventListener('click', async (event) => {
   const { act, node, name, id, root } = el.dataset;
   if (el.tagName === 'BUTTON') event.stopPropagation();
   if (act.startsWith('hw-')) { hwAction(act, el); return; }      // the Hardware section has its own file, hardware.js
+  if (act.startsWith('al-')) { alAction(act, el); return; }      // alerts and notifications: monitoring.js
   const form = store.form;
   switch (act) {
     case 'close': closeDrawer(); break;
@@ -2391,6 +2393,7 @@ document.addEventListener('click', async (event) => {
 
 document.addEventListener('change', async (event) => {
   const el = event.target;
+  if (el.dataset.alKind !== undefined) { syncInputs(); drawAlChannel(); return; }
   if (el.dataset.hwPower !== undefined) { hwPower(el); return; }
   if (el.dataset.hwSpan !== undefined) { hw.span = el.value; el.blur(); loadHwTab(); return; }
   if (el.dataset.nodeHardware) {      // on the Nodes page: link the node to a physical server, or unlink it
@@ -2548,8 +2551,8 @@ document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && 
 function route() {
   if (store.form && $('#launch-root')) syncInputs();      // leaving the launch page: remember what was typed, it is there again on return
   const view = location.hash.slice(1);
-  state.view = ['dashboard', 'instances', 'images', 'nodes', 'networks', 'groups', 'directories', 'hardware', 'regions', 'tenants', 'users', 'roles', 'keys', 'scripts', 'storage', 'security', 'portalkey', 'activity', 'branding', 'launch'].includes(view) ? view : 'dashboard';
-  const needs = { images: 'instances.create', networks: 'instances.create', groups: 'instances.modify', directories: 'infra.manage', hardware: 'hardware.view', nodes: 'infra.manage', regions: 'infra.manage',
+  state.view = ['dashboard', 'instances', 'images', 'nodes', 'networks', 'groups', 'directories', 'hardware', 'alerts', 'regions', 'tenants', 'users', 'roles', 'keys', 'scripts', 'storage', 'security', 'portalkey', 'activity', 'branding', 'launch'].includes(view) ? view : 'dashboard';
+  const needs = { images: 'instances.create', networks: 'instances.create', groups: 'instances.modify', directories: 'infra.manage', hardware: 'hardware.view', alerts: 'monitoring.manage', nodes: 'infra.manage', regions: 'infra.manage',
     tenants: 'access.manage', users: 'access.manage', roles: 'access.manage', keys: 'instances.create', scripts: 'instances.create', storage: 'infra.manage', security: 'access.manage', portalkey: 'access.manage', activity: 'access.manage', branding: 'access.manage', launch: 'instances.create' }[state.view];
   if (state.me && needs && !can(needs)) state.view = 'dashboard';        // pages this role cannot use
   render();
@@ -2565,6 +2568,7 @@ function loadView() {
   if (view === 'groups') return loadGroups().then(again);
   if (view === 'directories') return loadDirectories().then(again);
   if (view === 'hardware') return loadHardware().then(again);
+  if (view === 'alerts') { al.dirty = false; return loadAlerts().then(again); }
   if (view === 'images') return loadNodeImages();
   if (view === 'networks') return loadNetworks();
   if (view === 'nodes') return Promise.all([loadNetworks(), can('hardware.view') ? loadHardware() : null]).then(again);

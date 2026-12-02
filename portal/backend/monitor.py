@@ -23,6 +23,7 @@ SETTINGS_FILE = core.DATA_DIR / "monitor.json"
 DEFAULTS = {"interval": 300, "keep_days": 30}      # seconds between two looks; days of history kept in the portal
 HEALTH_NUMBER = {"ok": 0, "warning": 1, "critical": 2}
 latest: dict = {"servers": {}, "nodes": {}, "at": 0}      # what the last look found, for the pages and the alerts
+after_look: list = []                              # functions called with 'latest' after every look
 _db_lock = threading.Lock()
 _started = threading.Event()
 _lookers = ThreadPoolExecutor(max_workers=8)       # its own workers: a look waits for requests that run on hardware's workers
@@ -90,8 +91,9 @@ def look_at_server(name: str, server: dict, now: int) -> tuple:
     parts = {label: hardware.health(dell.get(key)) for label, key in [
         ("Processors", "CPURollupStatus"), ("Memory", "SysMemPrimaryStatus"), ("Storage", "StorageRollupStatus"), ("Fans", "FanRollupStatus"), ("Power supplies", "PSRollupStatus"),
         ("Temperatures", "TempRollupStatus"), ("Voltages", "VoltRollupStatus"), ("Batteries", "BatteryRollupStatus"), ("Intrusion", "IntrusionRollupStatus")] if dell.get(key)}
+    inlet = next((value for metric, value in measured.items() if metric.startswith("temp.") and "inlet" in metric.lower()), None)
     return ([(now, "server", name, metric, value) for metric, value in measured.items()],
-            {"online": True, "health": overall, "power": str(system.get("PowerState") or "").lower(), "parts": parts, "watts": measured.get("power.watts")})
+            {"online": True, "health": overall, "power": str(system.get("PowerState") or "").lower(), "parts": parts, "watts": measured.get("power.watts"), "inlet": inlet})
 
 
 def look_at_nodes(now: int) -> tuple:
@@ -122,6 +124,11 @@ def look() -> dict:
         node_rows, found_nodes = [], {}
     store(rows + node_rows)
     latest.update(servers=found_servers, nodes=found_nodes, at=now)
+    for call in after_look:                    # for example the alerts: they compare what was found with what was found before
+        try:
+            call(latest)
+        except Exception as exc:
+            print("monitor: after a look:", exc, flush=True)
     return latest
 
 

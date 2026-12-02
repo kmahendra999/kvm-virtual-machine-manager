@@ -31,6 +31,9 @@
       <div class="nav-group" data-perm="hardware.view"><h4>Hardware</h4>
         <a href="#hardware" data-view="hardware" data-perm="hardware.view">Servers</a>
       </div>
+      <div class="nav-group" data-perm="monitoring.manage"><h4>Monitoring</h4>
+        <a href="#alerts" data-view="alerts" data-perm="monitoring.manage">Alerts and notifications</a>
+      </div>
       <div class="nav-group"><h4>Instances</h4>
         <a href="#instances" data-view="instances">Instances</a>
         <a href="#images" data-view="images" data-perm="instances.create">Images</a>
@@ -76,6 +79,7 @@
   <div class="auth" id="auth" hidden></div>
   <div id="toasts"></div>
   <script src="hardware.js"></script>
+<script src="monitoring.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
