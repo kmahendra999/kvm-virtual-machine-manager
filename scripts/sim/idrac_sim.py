@@ -14,6 +14,7 @@ certificate that is made at start, like a real iDRAC has.
 import base64
 import copy
 import hmac
+import json
 import os
 import subprocess
 import tempfile
@@ -82,6 +83,53 @@ def usable_bytes(level: str, sizes: list) -> int:
     return 0
 
 
+# BIOS settings: name -> (label, menu, kind, value, choices or None, read-only). A change waits until the next restart.
+BIOS_SETTINGS = {
+    "SystemModelName": ("System Model Name", "System Information", "String", MODEL_NAME, None, True),
+    "SystemBiosVersion": ("System BIOS Version", "System Information", "String", BIOS, None, True),
+    "BootMode": ("Boot Mode", "Boot Settings", "Enumeration", "Uefi", [("Uefi", "UEFI"), ("Bios", "BIOS")], False),
+    "LogicalProc": ("Logical Processor", "Processor Settings", "Enumeration", "Enabled", [("Enabled", "Enabled"), ("Disabled", "Disabled")], False),
+    "ProcVirtualization": ("Virtualization Technology", "Processor Settings", "Enumeration", "Enabled", [("Enabled", "Enabled"), ("Disabled", "Disabled")], False),
+    "SriovGlobalEnable": ("SR-IOV Global Enable", "Integrated Devices", "Enumeration", "Disabled", [("Enabled", "Enabled"), ("Disabled", "Disabled")], False),
+    "EmbSata": ("Embedded SATA", "SATA Settings", "Enumeration", "AhciMode", [("AhciMode", "AHCI Mode"), ("RaidMode", "RAID Mode"), ("Off", "Off")], False),
+    "SysProfile": ("System Profile", "System Profile Settings", "Enumeration", "PerfPerWattOptimizedDapc",
+                   [("PerfPerWattOptimizedDapc", "Performance Per Watt (DAPC)"), ("PerfOptimized", "Performance"), ("Custom", "Custom")], False),
+    "AcPwrRcvry": ("AC Power Recovery", "System Security", "Enumeration", "Last", [("Last", "Last"), ("On", "On"), ("Off", "Off")], False),
+    "AcPwrRcvryUserDelay": ("User Defined Delay (60 s to 600 s)", "System Security", "Integer", 60, None, False),
+    "TpmSecurity": ("TPM Security", "System Security", "Enumeration", "On", [("On", "On"), ("Off", "Off")], False),
+    "SecureBoot": ("Secure Boot", "System Security", "Enumeration", "Disabled", [("Enabled", "Enabled"), ("Disabled", "Disabled")], False),
+    "MemTest": ("System Memory Testing", "Memory Settings", "Enumeration", "Disabled", [("Enabled", "Enabled"), ("Disabled", "Disabled")], False),
+    "NumLock": ("Keyboard NumLock", "Miscellaneous Settings", "Enumeration", "On", [("On", "On"), ("Off", "Off")], False),
+    "AssetTag": ("Asset Tag", "Miscellaneous Settings", "String", "", None, False),
+}
+state["bios"] = {name: spec[3] for name, spec in BIOS_SETTINGS.items()}
+state["bios_pending"] = {}
+state["boot_order"] = ["Boot0001", "Boot0002", "Boot0003"]
+state["boot_order_pending"] = None
+BOOT_NAMES = {"Boot0001": "Integrated RAID Controller 1: Windows Boot Manager", "Boot0002": "PXE Device 1: Integrated NIC 1 Port 1 Partition 1", "Boot0003": "Virtual Optical Drive"}
+state["power_cap"] = None
+state["ps_policy"] = "A/B Grid Redundant"
+PS_POLICIES = ["Not Redundant", "A/B Grid Redundant"]
+state["media"] = {"CD": {"image": None, "types": ["CD", "DVD"]}, "RemovableDisk": {"image": None, "types": ["USBStick"]}}
+state["exports"] = {}
+
+
+def apply_pending():
+    """What waits for a restart is applied by the restart: BIOS settings and the boot order."""
+    if state["bios_pending"]:
+        state["bios"].update(state["bios_pending"])
+        if "AssetTag" in state["bios_pending"]:
+            state["asset_tag"] = str(state["bios_pending"]["AssetTag"])
+        state["bios_pending"] = {}
+        log("The BIOS settings were changed.", message_id="BIOS001", sel=False)
+    if state["boot_order_pending"]:
+        state["boot_order"], state["boot_order_pending"] = state["boot_order_pending"], None
+        log("The boot order was changed.", message_id="BIOS002", sel=False)
+    for j in state["jobs"]:
+        if j.get("_on_restart") and j["JobState"] == "Scheduled":
+            j.update(JobState="Completed", PercentComplete=100, EndTime=now(), Message="Job completed successfully.", MessageId="PR19")
+
+
 def now(offset: float = 0) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S-00:00", time.gmtime(time.time() + offset))
 
@@ -113,7 +161,7 @@ def tick():
         state["power"] = "On"
         log("The server power is turned on.", message_id="SYS1000")
     for j in state["jobs"]:
-        if j["JobState"] in ("Scheduled", "Running"):
+        if j["JobState"] in ("Scheduled", "Running") and not j.get("_on_restart"):
             left = j["_done"] - time.time()
             if left <= 0:
                 j.update(JobState="Failed" if j["_fail"] else "Completed", PercentComplete=100, EndTime=now(),
@@ -217,7 +265,7 @@ def resources() -> dict:
     out[chassis + "/Power"] = {
         "@odata.id": chassis + "/Power", "Id": "Power", "Name": "Power",
         "PowerControl": [{"MemberId": "PowerControl", "Name": "System Power Control", "PowerConsumedWatts": watts, "PowerCapacityWatts": 1500, "PowerAllocatedWatts": 1100,
-                          "PowerLimit": {"LimitInWatts": None, "LimitException": None},
+                          "PowerLimit": {"LimitInWatts": state["power_cap"], "LimitException": "NoAction" if state["power_cap"] else None},
                           "PowerMetrics": {"AverageConsumedWatts": int(watts * 0.94), "MaxConsumedWatts": int(watts * 1.3), "MinConsumedWatts": int(watts * 0.7), "IntervalInMin": 60}}],
         "PowerSupplies": [{"MemberId": "PSU.Slot.%d" % n, "Name": "PS%d Status" % n, "Model": "PWR SPLY,750W,RDNT,DELTA", "Manufacturer": "DELL", "PowerCapacityWatts": 750, "LineInputVoltage": 230,
                            "PowerInputWatts": watts // 2 + 6, "PowerOutputWatts": watts // 2, "FirmwareVersion": "00.1D.7D", "SerialNumber": "CNDED00%05d" % (SERIAL + n), "Status": status()} for n in (1, 2)],
@@ -232,7 +280,7 @@ def resources() -> dict:
         "Id": "NIC.1", "Name": "Manager Ethernet Interface", "MACAddress": mac(0), "HostName": "idrac-" + TAG, "FQDN": "idrac-" + TAG, "SpeedMbps": 1000,
         "IPv4Addresses": [{"Address": "100.101.4.%d" % (SERIAL % 200 + 20), "SubnetMask": "255.255.255.0", "Gateway": "100.101.4.1", "AddressOrigin": "Static"}], "Status": status()}})
     attributes = {"ServerOS.1.HostName": system["HostName"], "ServerOS.1.OSName": "Windows Server 2022" if on else "", "ServerOS.1.OSVersion": "10.0" if on else "",
-                  "ServerPwr.1.PSRedPolicy": "A/B Grid Redundant", "ServerTopology.1.DataCenterName": "", "ServerTopology.1.RackName": "", "ServerTopology.1.RackSlot": "1"}
+                  "ServerPwr.1.PSRedPolicy": state["ps_policy"], "ServerTopology.1.DataCenterName": "", "ServerTopology.1.RackName": "", "ServerTopology.1.RackSlot": "1"}
     out["/redfish/v1/Managers/System.Embedded.1/Attributes"] = {"@odata.id": "/redfish/v1/Managers/System.Embedded.1/Attributes", "Id": "SystemAttributes", "Attributes": attributes}
     license_entry = {"Id": "FD00000011364489", "Name": LICENSE, "LicenseDescription": [LICENSE], "LicenseType": "Perpetual" if IDRAC8 else "Production", "LicensePrimaryStatus": "OK",
                      "EntitlementID": "FD00000011364489", "LicenseInstallDate": "2023-03-20T09:00:00-00:00", "Status": status()}
@@ -248,6 +296,27 @@ def resources() -> dict:
     out["/redfish/v1/UpdateService/FirmwareInventory"] = collection("/redfish/v1/UpdateService/FirmwareInventory", {
         "Installed-%d-%s" % (100 + i, version): {"Id": "Installed-%d-%s" % (100 + i, version), "Name": name, "Version": version, "Updateable": True, "Status": status(),
                                                  "Oem": {"Dell": {"DellSoftwareInventory": {"InstallationDate": "2023-03-22T10:1%d:00Z" % (i % 10)}}}} for i, (name, version) in enumerate(firmware)})
+
+    system["Boot"]["BootOrder"] = list(state["boot_order"])
+    system["Boot"]["BootOptions"] = ref(systems + "/BootOptions")
+    out[systems + "/BootOptions"] = collection(systems + "/BootOptions", {
+        bid: {"Id": bid, "Name": bid, "DisplayName": BOOT_NAMES[bid], "BootOptionEnabled": True, "BootOptionReference": bid, "UefiDevicePath": "PciRoot(0x0)/Pci(0x%d,0x0)" % (i + 1)}
+        for i, bid in enumerate(state["boot_order"])})
+    out[systems + "/Bios"] = {"@odata.id": systems + "/Bios", "Id": "Bios", "Name": "BIOS Configuration Current Settings", "AttributeRegistry": "BiosAttributeRegistry.v1_0_0",
+                              "Attributes": dict(state["bios"]), "@Redfish.Settings": {"SettingsObject": ref(systems + "/Bios/Settings"), "SupportedApplyTimes": ["OnReset"]}}
+    out[systems + "/Bios/Settings"] = {"@odata.id": systems + "/Bios/Settings", "Id": "Settings", "Name": "BIOS Configuration Pending Settings", "Attributes": dict(state["bios_pending"])}
+    out[systems + "/Bios/BiosRegistry"] = {"@odata.id": systems + "/Bios/BiosRegistry", "Id": "BiosAttributeRegistry.v1_0_0", "RegistryEntries": {"Attributes": [
+        {"AttributeName": name, "DisplayName": label, "MenuPath": "./" + menu.replace(" ", ""), "Type": kind, "ReadOnly": locked, "HelpText": label + ".", "DisplayOrder": order,
+         **({"Value": [{"ValueName": value, "ValueDisplayName": shown} for value, shown in choices]} if choices else {}),
+         **({"LowerBound": 60, "UpperBound": 600} if kind == "Integer" else {"MaxLength": 63} if kind == "String" else {})}
+        for order, (name, (label, menu, kind, _value, choices, locked)) in enumerate(BIOS_SETTINGS.items())],
+        "Menus": [{"MenuName": menu.replace(" ", ""), "DisplayName": menu} for menu in dict.fromkeys(spec[1] for spec in BIOS_SETTINGS.values())]}}
+    if not IDRAC8:      # the older controller has no virtual media over Redfish
+        media = {key: {"Id": key, "Name": "Virtual " + key, "MediaTypes": m["types"], "Image": m["image"], "ImageName": (m["image"] or "").rsplit("/", 1)[-1] or None, "Inserted": bool(m["image"]),
+                       "WriteProtected": True, "ConnectedVia": "URI" if m["image"] else "NotConnected",
+                       "Actions": {"#VirtualMedia.InsertMedia": {"target": f"{managers}/VirtualMedia/{key}/Actions/VirtualMedia.InsertMedia"},
+                                   "#VirtualMedia.EjectMedia": {"target": f"{managers}/VirtualMedia/{key}/Actions/VirtualMedia.EjectMedia"}}} for key, m in state["media"].items()}
+        out[managers + "/VirtualMedia"] = collection(managers + "/VirtualMedia", media)
 
     storage = systems + "/Storage"
     used = {d: vid for vid, v in state["volumes"].items() for d in v["drives"]}
@@ -356,8 +425,10 @@ async def reset(request: Request):
                 state["power"] = "Off"
                 state["_on_at"] = time.time() + 3
             log("The server was restarted (%s)." % wanted, message_id="SYS1003")
-        if wanted in ("On", "ForceRestart", "GracefulRestart", "PowerCycle") and state["boot_enabled"] == "Once":
-            state.update(boot_enabled="Disabled", boot_target="None")      # a one-time boot choice is used up by the next start
+        if wanted in ("On", "ForceRestart", "GracefulRestart", "PowerCycle"):
+            apply_pending()
+            if state["boot_enabled"] == "Once":
+                state.update(boot_enabled="Disabled", boot_target="None")      # a one-time boot choice is used up by the next start
     return empty()
 
 
@@ -375,11 +446,22 @@ async def change(request: Request):
                 return error(400, "The value %s for the property IndicatorLED is not in the list of acceptable values." % body["IndicatorLED"], "Base.1.12.PropertyValueNotInList")
             state["led"] = body["IndicatorLED"] == "Blinking"
         if "AssetTag" in body:
-            state["asset_tag"] = str(body["AssetTag"])[:63]
+            state["asset_tag"] = state["bios"]["AssetTag"] = str(body["AssetTag"])[:63]
         boot = body.get("Boot") or {}
-        if boot:
-            state["boot_target"] = boot.get("BootSourceOverrideTarget", state["boot_target"])
-            state["boot_enabled"] = boot.get("BootSourceOverrideEnabled", "Once")
+        if "BootOrder" in boot:
+            if IDRAC8:
+                return error(400, "The property BootOrder is a read only property and cannot be assigned a value.", "Base.1.0.PropertyNotWritable")
+            if sorted(boot["BootOrder"]) != sorted(state["boot_order"]):
+                return error(400, "The boot order must list every boot option exactly once.", "IDRAC.2.9.SYS426")
+            state["boot_order_pending"] = list(boot["BootOrder"])
+            job("Configure: BIOS.Setup.1-1")
+            state["jobs"][0]["_on_restart"] = True
+        if "BootSourceOverrideTarget" in boot or "BootSourceOverrideEnabled" in boot:
+            target = boot.get("BootSourceOverrideTarget", state["boot_target"])
+            if target not in ("None", "Pxe", "Cd", "Hdd", "BiosSetup", "Utilities", "UefiTarget", "SDCard", "UefiHttp"):
+                return error(400, "The value %s for the property BootSourceOverrideTarget is not in the list of acceptable values." % target, "Base.1.12.PropertyValueNotInList")
+            state["boot_target"] = target
+            state["boot_enabled"] = boot.get("BootSourceOverrideEnabled", "Once") if target != "None" else "Disabled"
         if "LocationIndicatorActive" in body or "IndicatorLED" in body:
             log("The identify light was turned %s." % ("on" if state["led"] else "off"), message_id="SYS1010", sel=False)
     return JSONResponse({"Success": {"Message": "Successfully Completed Request"}}, 200) if IDRAC8 else empty()
@@ -405,6 +487,157 @@ async def delete_job(job_id: str):
             return error(409, "The job cannot be deleted while it is running.", "IDRAC.2.9.JCP013")
         state["jobs"].remove(found)
     return JSONResponse({"@Message.ExtendedInfo": [{"Message": "The specified job was deleted", "MessageId": "IDRAC.2.9.SUP020"}]}, 200)
+
+
+@app.patch(SYSTEM + "/Bios/Settings")
+async def change_bios(request: Request):
+    if IDRAC8:
+        return read_only()
+    wanted = (await request.json()).get("Attributes") or {}
+    with lock:
+        for name, value in wanted.items():
+            spec = BIOS_SETTINGS.get(name)
+            if spec is None:
+                return error(400, "The attribute %s is not a BIOS attribute of this server." % name, "Base.1.12.PropertyUnknown")
+            if spec[5]:
+                return error(400, "The attribute %s is read-only and cannot be changed." % name, "Base.1.12.PropertyNotWritable")
+            if spec[2] == "Enumeration" and value not in [choice for choice, _shown in spec[4]]:
+                return error(400, "The value %s for the attribute %s is not in the list of acceptable values." % (value, name), "Base.1.12.PropertyValueNotInList")
+            if spec[2] == "Integer" and not (isinstance(value, int) and 60 <= value <= 600):
+                return error(400, "The value %s for the attribute %s is out of range." % (value, name), "Base.1.12.PropertyValueOutOfRange")
+            if spec[2] == "String" and (not isinstance(value, str) or len(value) > 63):
+                return error(400, "The value for the attribute %s is too long." % name, "Base.1.12.PropertyValueFormatError")
+        if not wanted:
+            return error(400, "No attribute was given.", "Base.1.12.MalformedJSON")
+        state["bios_pending"].update(wanted)
+        if not any(j.get("_on_restart") and j["JobState"] == "Scheduled" for j in state["jobs"]):
+            job("Configure: BIOS.Setup.1-1")
+            state["jobs"][0]["_on_restart"] = True
+        return Response(status_code=202, headers={"Location": MANAGER + "/Jobs/" + state["jobs"][0]["Id"]})
+
+
+@app.post(SYSTEM + "/Bios/Settings/Actions/Oem/DellManager.ClearPending")
+async def clear_pending():
+    with lock:
+        state["bios_pending"] = {}
+        state["boot_order_pending"] = None
+        state["jobs"] = [j for j in state["jobs"] if not (j.get("_on_restart") and j["JobState"] == "Scheduled")]
+    return JSONResponse({"@Message.ExtendedInfo": [{"Message": "Successfully Completed Request", "MessageId": "Base.1.12.Success"}]})
+
+
+@app.patch("/redfish/v1/Chassis/System.Embedded.1/Power")
+async def change_power(request: Request):
+    controls = (await request.json()).get("PowerControl") or [{}]
+    limit = (controls[0].get("PowerLimit") or {}).get("LimitInWatts", "missing")
+    with lock:
+        if limit == "missing" or not (limit is None or (isinstance(limit, int) and 200 <= limit <= 1500)):
+            return error(400, "The power cap must be between 200 and 1500 watts for this server.", "IDRAC.2.9.PWR8557")
+        if limit is not None and "Datacenter" not in LICENSE and "Enterprise" not in LICENSE:
+            return error(403, "The required license is missing or expired.", "IDRAC.2.9.LIC501")
+        state["power_cap"] = limit
+    return JSONResponse({"@Message.ExtendedInfo": [{"Message": "Successfully Completed Request", "MessageId": "Base.1.12.Success"}]})
+
+
+@app.patch("/redfish/v1/Managers/System.Embedded.1/Attributes")
+async def change_attributes(request: Request):
+    wanted = (await request.json()).get("Attributes") or {}
+    with lock:
+        for name, value in wanted.items():
+            if name != "ServerPwr.1.PSRedPolicy":
+                return error(400, "The attribute %s cannot be changed here." % name, "Base.1.12.PropertyNotWritable")
+            if value not in PS_POLICIES:
+                return error(400, "The value %s for the attribute %s is not in the list of acceptable values." % (value, name), "Base.1.12.PropertyValueNotInList")
+            state["ps_policy"] = value
+    return JSONResponse({"@Message.ExtendedInfo": [{"Message": "Successfully Completed Request", "MessageId": "Base.1.12.Success"}]})
+
+
+@app.post(MANAGER + "/VirtualMedia/{device}/Actions/VirtualMedia.{action}")
+async def virtual_media(device: str, action: str, request: Request):
+    if IDRAC8 or device not in state["media"]:
+        return error(404, "Unable to complete the operation because the resource entered is not found.", "IDRAC.2.9.SYS403")
+    body = await request.json() if action == "InsertMedia" else {}
+    with lock:
+        slot = state["media"][device]
+        if action == "InsertMedia":
+            image = str(body.get("Image") or "")
+            if slot["image"]:
+                return error(500, "The Virtual Media image server is already connected.", "IDRAC.2.9.VRM0012")
+            if not image.lower().startswith(("http://", "https://", "nfs://", "//")) or not image.lower().endswith((".iso", ".img")):
+                return error(400, "Unable to locate the ISO or IMG image file or folder in the network share location because the file or folder path or the user credentials entered are incorrect.", "IDRAC.2.9.RAC0720")
+            slot["image"] = image
+            log("Virtual media image %s was connected." % image.rsplit("/", 1)[-1], message_id="VME0001", sel=False)
+        elif action == "EjectMedia":
+            if not slot["image"]:
+                return error(500, "No Virtual Media devices are currently connected.", "IDRAC.2.9.VRM0009")
+            slot["image"] = None
+        else:
+            return error(404, "The action is not supported by the resource.", "Base.1.12.ActionNotSupported")
+    return empty()
+
+
+PROFILE = MANAGER + "/Actions/Oem/EID_674_Manager."
+
+
+def profile_document() -> dict:
+    return {"SystemConfiguration": {"Model": MODEL_NAME, "ServiceTag": TAG, "TimeStamp": time.strftime("%a %b %d %H:%M:%S %Y", time.gmtime()), "Components": [
+        {"FQDD": "BIOS.Setup.1-1", "Attributes": [{"Name": name, "Value": str(value), "Set On Import": "False" if BIOS_SETTINGS[name][5] else "True", "Comment": "Read-Only" if BIOS_SETTINGS[name][5] else "Read and Write"}
+                                                 for name, value in state["bios"].items()]},
+        {"FQDD": "System.Embedded.1", "Attributes": [{"Name": "ServerPwr.1#PSRedPolicy", "Value": state["ps_policy"], "Set On Import": "True", "Comment": "Read and Write"}]}]}}
+
+
+@app.post(PROFILE + "ExportSystemConfiguration")
+async def export_profile(request: Request):
+    body = await request.json()
+    if IDRAC8:
+        return read_only()
+    if body.get("ExportFormat") not in ("JSON", "XML"):
+        return error(400, "The value for the property ExportFormat is not in the list of acceptable values.", "Base.1.12.PropertyValueNotInList")
+    with lock:
+        jid = job("Export: Server Configuration Profile", 2)
+        state["exports"][jid] = profile_document()
+    return Response(status_code=202, headers={"Location": "/redfish/v1/TaskService/Tasks/" + jid})
+
+
+@app.post(PROFILE + "ImportSystemConfiguration")
+async def import_profile(request: Request):
+    body = await request.json()
+    if IDRAC8:
+        return read_only()
+    try:
+        document = json.loads(body.get("ImportBuffer") or "")["SystemConfiguration"]
+        components = {c["FQDD"]: {a["Name"]: a["Value"] for a in c["Attributes"] if a.get("Set On Import", "True") == "True"} for c in document["Components"]}
+    except (ValueError, KeyError, TypeError):
+        return error(400, "Unable to import the Server Configuration Profile because the file is not a valid profile.", "IDRAC.2.9.SYS051")
+    with lock:
+        bad = [name for name in components.get("BIOS.Setup.1-1", {}) if name not in BIOS_SETTINGS]
+        jid = job("Import: Server Configuration Profile", 3, fail=bool(bad))
+        if not bad:
+            for name, value in components.get("BIOS.Setup.1-1", {}).items():
+                kind, choices = BIOS_SETTINGS[name][2], BIOS_SETTINGS[name][4]
+                if kind == "Enumeration" and value not in [c for c, _s in choices]:
+                    continue
+                state["bios"][name] = int(value) if kind == "Integer" and str(value).isdigit() else value
+            state["asset_tag"] = str(state["bios"].get("AssetTag") or "")
+            policy = components.get("System.Embedded.1", {}).get("ServerPwr.1#PSRedPolicy")
+            if policy in PS_POLICIES:
+                state["ps_policy"] = policy
+            log("A Server Configuration Profile was imported.", message_id="SYS053", sel=False)
+    return Response(status_code=202, headers={"Location": "/redfish/v1/TaskService/Tasks/" + jid})
+
+
+@app.get("/redfish/v1/TaskService/Tasks/{jid}")
+async def task(jid: str):
+    with lock:
+        tick()
+        found = next((j for j in state["jobs"] if j["Id"] == jid), None)
+        if found is None:
+            return error(404, "Invalid Job ID.", "IDRAC.2.9.SUP011")
+        if found["JobState"] in ("Scheduled", "Running"):
+            return JSONResponse({"@odata.id": "/redfish/v1/TaskService/Tasks/" + jid, "Id": jid, "TaskState": "Running", "PercentComplete": found["PercentComplete"]}, 202)
+        if jid in state["exports"] and found["JobState"] == "Completed":
+            return JSONResponse(state["exports"][jid])       # a finished export answers with the profile itself
+        return JSONResponse({"@odata.id": "/redfish/v1/TaskService/Tasks/" + jid, "Id": jid, "TaskState": "Completed" if found["JobState"] == "Completed" else "Exception",
+                             "TaskStatus": "OK" if found["JobState"] == "Completed" else "Critical", "Messages": [{"Message": found["Message"], "MessageId": found["MessageId"]}]})
 
 
 STORAGE = SYSTEM + "/Storage/" + CONTROLLER

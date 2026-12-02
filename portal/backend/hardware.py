@@ -63,6 +63,16 @@ core.ACTIVITY_RULES[:0] = [
     ("DELETE", r"/api/hardware/(?P<x>[^/]+)/storage/[^/]+/volumes/(?P<v>[^/]+)", lambda g, b: ("Deleted virtual disk on server", f"{g['v']} on {g['x']}")),
     ("POST", r"/api/hardware/(?P<x>[^/]+)/storage/[^/]+/volumes/(?P<v>[^/]+)/initialize", lambda g, b: ("Initialized virtual disk on server", f"{g['v']} on {g['x']}")),
     ("POST", r"/api/hardware/(?P<x>[^/]+)/storage/drives/(?P<d>[^/]+)/spare", lambda g, b: ("Made disk a hot spare" if b.get("on") else "Removed hot spare", f"{g['d']} on {g['x']}")),
+    ("PUT", r"/api/hardware/(?P<x>[^/]+)/config/boot-once", lambda g, b: ("Set one-time boot of server", f"{g['x']}: {b.get('target')}")),
+    ("PUT", r"/api/hardware/(?P<x>[^/]+)/config/boot-order", lambda g, b: ("Changed boot order of server", g["x"])),
+    ("PUT", r"/api/hardware/(?P<x>[^/]+)/config/power", lambda g, b: ("Changed power settings of server", f"{g['x']}: cap {b.get('cap_watts') or 'none'}")),
+    ("PUT", r"/api/hardware/(?P<x>[^/]+)/config/asset-tag", lambda g, b: ("Changed asset tag of server", g["x"])),
+    ("POST", r"/api/hardware/(?P<x>[^/]+)/config/media/(?P<d>[^/]+)/insert", lambda g, b: ("Connected virtual media on server", f"{g['x']}: {str(b.get('url'))[:120]}")),
+    ("POST", r"/api/hardware/(?P<x>[^/]+)/config/media/(?P<d>[^/]+)/eject", lambda g, b: ("Disconnected virtual media on server", g["x"])),
+    ("PUT", r"/api/hardware/(?P<x>[^/]+)/bios", lambda g, b: ("Changed BIOS settings of server", f"{g['x']}: {', '.join(list(b.get('attributes') or {})[:12])}")),
+    ("DELETE", r"/api/hardware/(?P<x>[^/]+)/bios/pending", lambda g, b: ("Discarded pending BIOS settings of server", g["x"])),
+    ("POST", r"/api/hardware/(?P<x>[^/]+)/profile/export", lambda g, b: ("Exported configuration profile of server", g["x"])),
+    ("POST", r"/api/hardware/(?P<x>[^/]+)/profile/import", lambda g, b: ("Imported configuration profile into server", g["x"])),
     ("POST", r"/api/hardware/(?P<x>[^/]+)/notes", lambda g, b: ("Added a note to server", g["x"])),
     ("DELETE", r"/api/hardware/(?P<x>[^/]+)/notes/(?P<n>[^/]+)", lambda g, b: ("Deleted a note of server", g["x"])),
 ]
@@ -656,6 +666,277 @@ def spare_drive(name: str, drive: str, body: DriveSwitch, request: Request):
     need_raid(server)
     rf = client(server, timeout=40)
     return job_from(rf, *rf.request("POST", RAID_SERVICE + ("AssignSpare" if body.on else "UnassignSpare"), {"TargetFQDD": storage_id(drive)}))
+
+
+# -------------------------------------------------------- configuration ---
+SYSTEM_ATTRIBUTES = "/redfish/v1/Managers/System.Embedded.1/Attributes"
+PROFILE_ACTIONS = MANAGER + "/Actions/Oem/EID_674_Manager."
+BOOT_TARGETS = {"None": "Normal boot order", "Pxe": "Network (PXE)", "Cd": "Virtual CD/DVD", "Hdd": "Hard disk", "BiosSetup": "BIOS setup", "Utilities": "Lifecycle Controller",
+                "UefiHttp": "Network (UEFI HTTP)", "SDCard": "SD card", "UefiTarget": "UEFI device path"}
+PS_POLICIES = ["Not Redundant", "A/B Grid Redundant"]
+MEDIA_NAMES = {"CD": "Virtual CD/DVD", "RemovableDisk": "Virtual removable disk", "1": "Virtual CD/DVD", "2": "Virtual removable disk"}
+
+
+def settings_changes(server: dict) -> bool:
+    """Whether the portal changes BIOS, boot order, virtual media and profiles on this controller (not on iDRAC8 yet)."""
+    return server.get("controller") != "iDRAC8"
+
+
+def need_settings(server: dict, what: str):
+    if not settings_changes(server):
+        raise HTTPException(409, f"{what} through the portal is not supported on iDRAC8 yet. Use the controller's own page for this server.")
+
+
+def done(rf: Redfish, status: int, parsed) -> dict:
+    if status >= 400:
+        raise HTTPException(409 if status in (400, 409, 500) else 404 if status == 404 else 502, rf.reason(parsed))
+    return {"ok": True}
+
+
+def read_media(rf: Redfish) -> list:
+    found = rf.first(MANAGER + "/VirtualMedia" + EXPAND, SYSTEM + "/VirtualMedia" + EXPAND)
+    return [{"id": m.get("Id") or "", "name": MEDIA_NAMES.get(str(m.get("Id")), m.get("Name") or str(m.get("Id"))), "inserted": bool(m.get("Inserted")), "image": m.get("Image") or "",
+             "at": str(m.get("@odata.id") or "")} for m in members(found)]
+
+
+@router.get("/api/hardware/{name}/config")
+def configuration(name: str, request: Request):
+    server = server_for(request, name)
+    rf = client(server)
+    got = gather(system=lambda: rf.get(SYSTEM), options=lambda: rf.first(SYSTEM + "/BootOptions" + EXPAND), power=lambda: rf.first(CHASSIS + "/Power"),
+                 attributes=lambda: rf.first(SYSTEM_ATTRIBUTES, MANAGER + "/Oem/Dell/DellAttributes/System.Embedded.1"), media=lambda: read_media(rf))
+    system = got["system"]
+    if system is None:
+        raise HTTPException(502, got.get("_error") or f"{server['host']} did not answer.")
+    boot = system.get("Boot") or {}
+    labels = {o.get("Id") or o.get("BootOptionReference"): o.get("DisplayName") or o.get("Name") or "" for o in members(got["options"])}
+    control = ((got["power"] or {}).get("PowerControl") or [{}])[0]
+    offered = boot.get("BootSourceOverrideTarget@Redfish.AllowableValues") or list(BOOT_TARGETS)
+    once = boot.get("BootSourceOverrideTarget") if (boot.get("BootSourceOverrideEnabled") or "Disabled") != "Disabled" else "None"
+    return {"changes": settings_changes(server), "power_state": str(system.get("PowerState") or "").lower(),
+            "boot": {"order": [{"id": ref, "name": labels.get(ref) or ref} for ref in boot.get("BootOrder") or []], "once": once or "None",
+                     "targets": [{"id": t, "name": BOOT_TARGETS[t]} for t in BOOT_TARGETS if t in offered and t != "UefiTarget"]},
+            "power": {"cap_watts": (control.get("PowerLimit") or {}).get("LimitInWatts"), "capacity_watts": control.get("PowerCapacityWatts"), "watts": control.get("PowerConsumedWatts"),
+                      "policy": ((got["attributes"] or {}).get("Attributes") or {}).get("ServerPwr.1.PSRedPolicy") or "", "policies": PS_POLICIES},
+            "media": [{key: m[key] for key in ("id", "name", "inserted", "image")} for m in got["media"] or []], "asset_tag": system.get("AssetTag") or ""}
+
+
+class BootOnce(BaseModel):
+    target: str
+
+
+@router.put("/api/hardware/{name}/config/boot-once")
+def boot_once(name: str, body: BootOnce, request: Request):
+    rf = client(server_for(request, name))
+    if body.target not in BOOT_TARGETS:
+        raise HTTPException(400, "Choose what the server should start from.")
+    boot = {"BootSourceOverrideTarget": body.target, "BootSourceOverrideEnabled": "Disabled" if body.target == "None" else "Once"}
+    return done(rf, *rf.request("PATCH", SYSTEM, {"Boot": boot}))
+
+
+class BootOrder(BaseModel):
+    order: list
+
+
+@router.put("/api/hardware/{name}/config/boot-order")
+def boot_order(name: str, body: BootOrder, request: Request):
+    server = server_for(request, name)
+    need_settings(server, "Changing the boot order")
+    order = [storage_id(str(ref)) for ref in body.order]
+    if not order or len(set(order)) != len(order):
+        raise HTTPException(400, "The boot order must list every boot option once.")
+    rf = client(server, timeout=40)
+    return done(rf, *rf.request("PATCH", SYSTEM, {"Boot": {"BootOrder": order}}))
+
+
+class PowerSettings(BaseModel):
+    cap_watts: Optional[int] = None            # None = no cap
+    policy: Optional[str] = None
+
+
+@router.put("/api/hardware/{name}/config/power")
+def power_settings(name: str, body: PowerSettings, request: Request):
+    rf = client(server_for(request, name))
+    if body.cap_watts is not None and not 1 <= body.cap_watts <= 100000:
+        raise HTTPException(400, "Power cap: a whole number of watts, or empty for no cap.")
+    if body.policy is not None and body.policy not in PS_POLICIES:
+        raise HTTPException(400, "Choose a redundancy policy from the list.")
+    done(rf, *rf.request("PATCH", CHASSIS + "/Power", {"PowerControl": [{"PowerLimit": {"LimitInWatts": body.cap_watts}}]}))
+    if body.policy is not None:
+        status, parsed = rf.request("PATCH", SYSTEM_ATTRIBUTES, {"Attributes": {"ServerPwr.1.PSRedPolicy": body.policy}})
+        if status >= 400:
+            status, parsed = rf.request("PATCH", MANAGER + "/Oem/Dell/DellAttributes/System.Embedded.1", {"Attributes": {"ServerPwr.1.PSRedPolicy": body.policy}})
+        done(rf, status, parsed)
+    return {"ok": True}
+
+
+class AssetTag(BaseModel):
+    value: str
+
+
+@router.put("/api/hardware/{name}/config/asset-tag")
+def asset_tag(name: str, body: AssetTag, request: Request):
+    rf = client(server_for(request, name))
+    value = body.value.strip()
+    if len(value) > 63 or any(not 32 <= ord(ch) < 127 for ch in value):
+        raise HTTPException(400, "Asset tag: up to 63 plain characters.")
+    return done(rf, *rf.request("PATCH", SYSTEM, {"AssetTag": value}))
+
+
+class MediaImage(BaseModel):
+    url: str
+
+
+def media_device(rf: Redfish, device: str) -> dict:
+    found = next((m for m in read_media(rf) if m["id"] == device), None)
+    if found is None:
+        raise HTTPException(404, "This server has no such virtual drive.")
+    return found
+
+
+@router.post("/api/hardware/{name}/config/media/{device}/insert")
+def insert_media(name: str, device: str, body: MediaImage, request: Request):
+    server = server_for(request, name)
+    need_settings(server, "Virtual media")
+    url = body.url.strip()
+    if not re.match(r"^(https?|nfs)://[^\s'\"<>]{4,400}$", url, re.I):
+        raise HTTPException(400, "Give the address of an image the controller can fetch itself, for example http://10.0.0.5/isos/ubuntu.iso (http, https or nfs).")
+    rf = client(server, timeout=60)
+    return done(rf, *rf.request("POST", media_device(rf, device)["at"] + "/Actions/VirtualMedia.InsertMedia", {"Image": url, "Inserted": True, "WriteProtected": True}))
+
+
+@router.post("/api/hardware/{name}/config/media/{device}/eject")
+def eject_media(name: str, device: str, request: Request):
+    server = server_for(request, name)
+    need_settings(server, "Virtual media")
+    rf = client(server, timeout=40)
+    return done(rf, *rf.request("POST", media_device(rf, device)["at"] + "/Actions/VirtualMedia.EjectMedia", {}))
+
+
+# BIOS settings: a change is kept as "pending" by the controller and applied by the BIOS at the next restart of the server.
+@router.get("/api/hardware/{name}/bios")
+def bios(name: str, request: Request):
+    server = server_for(request, name)
+    rf = client(server)
+    got = gather(now=lambda: rf.first(SYSTEM + "/Bios"), pending=lambda: rf.first(SYSTEM + "/Bios/Settings"), registry=lambda: rf.first(SYSTEM + "/Bios/BiosRegistry"))
+    if got["now"] is None:
+        raise HTTPException(502, got.get("_error") or "This controller did not hand out the BIOS settings.")
+    current, pending = got["now"].get("Attributes") or {}, (got["pending"] or {}).get("Attributes") or {}
+    entries = ((got["registry"] or {}).get("RegistryEntries") or {})
+    menus = {m.get("MenuName"): m.get("DisplayName") or m.get("MenuName") for m in entries.get("Menus") or []}
+    known = {e.get("AttributeName"): e for e in entries.get("Attributes") or []}
+    out = []
+    for attribute, value in current.items():
+        e = known.get(attribute) or {}
+        menu = str(e.get("MenuPath") or "").strip("./").split("/")[-1]
+        kind = {"Enumeration": "choice", "Integer": "number"}.get(e.get("Type"), "text")
+        out.append({"name": attribute, "label": e.get("DisplayName") or attribute, "group": menus.get(menu) or menu or "Other settings", "kind": kind, "value": value,
+                    "pending": pending.get(attribute), "has_pending": attribute in pending, "read_only": bool(e.get("ReadOnly")) or not e,
+                    "options": [{"id": o.get("ValueName"), "name": o.get("ValueDisplayName") or o.get("ValueName")} for o in e.get("Value") or []],
+                    "low": e.get("LowerBound"), "high": e.get("UpperBound"), "length": e.get("MaxLength"), "order": e.get("DisplayOrder") or 0})
+    out.sort(key=lambda a: (a["group"], a["order"], a["label"]))
+    return {"changes": settings_changes(server), "attributes": out, "pending": sum(1 for a in out if a["has_pending"])}
+
+
+class BiosChange(BaseModel):
+    attributes: dict
+
+
+@router.put("/api/hardware/{name}/bios")
+def change_bios(name: str, body: BiosChange, request: Request):
+    server = server_for(request, name)
+    need_settings(server, "Changing BIOS settings")
+    if not body.attributes or len(body.attributes) > 200 or any(not re.match(r"^[A-Za-z0-9_.#-]{1,80}$", str(k)) or not isinstance(v, (str, int)) or isinstance(v, bool)
+                                                                 for k, v in body.attributes.items()):
+        raise HTTPException(400, "Give the BIOS settings to change.")
+    rf = client(server, timeout=40)
+    status, parsed = rf.request("PATCH", SYSTEM + "/Bios/Settings", {"Attributes": body.attributes, "@Redfish.SettingsApplyTime": {"ApplyTime": "OnReset"}})
+    return done(rf, status, parsed)
+
+
+@router.delete("/api/hardware/{name}/bios/pending")
+def discard_bios(name: str, request: Request):
+    server = server_for(request, name)
+    need_settings(server, "Changing BIOS settings")
+    rf = client(server, timeout=40)
+    return done(rf, *rf.request("POST", SYSTEM + "/Bios/Settings/Actions/Oem/DellManager.ClearPending", {}))
+
+
+# Server configuration profile: all the settings of a server in one file, for a backup or to give another server the same settings.
+def wait_task(rf: Redfish, location: str, seconds: int = 90):
+    """Follows the job a controller started until it has an answer; returns the final answer."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        status, parsed = rf.request("GET", location)
+        if status == 200 and not (isinstance(parsed, dict) and parsed.get("TaskState") in ("Running", "New", "Starting", "Pending")):
+            return parsed
+        if status >= 400:
+            raise HTTPException(502, rf.reason(parsed))
+        time.sleep(1.5)
+    raise HTTPException(504, "The controller is still working on this. Look at the job queue in a moment.")
+
+
+def start_task(rf: Redfish, path: str, body: dict) -> str:
+    """Posts an action that the controller runs as a job and returns where that job can be followed."""
+    context = ssl.create_default_context()
+    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+    conn = http.client.HTTPSConnection(rf.name, rf.port, timeout=rf.timeout, context=context)
+    try:
+        conn.connect()
+        seen = hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()
+        if rf.fingerprint and not secrets.compare_digest(seen, rf.fingerprint):
+            raise HTTPException(502, f"{rf.host} shows a different certificate than when it was added, so the portal did not sign in.")
+        conn.request("POST", path, body=json.dumps(body).encode(), headers={"Content-Type": "application/json", "Accept": "application/json", "Authorization": rf.auth})
+        response = conn.getresponse()
+        raw = response.read()
+        if response.status >= 400:
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = None
+            raise HTTPException(409 if response.status in (400, 405, 409) else 502, rf.reason(parsed))
+        location = response.getheader("Location") or ""
+        if not location.startswith("/redfish/"):
+            raise HTTPException(502, "The controller accepted the request but did not say where to follow it.")
+        return location
+    except (OSError, http.client.HTTPException) as exc:
+        raise HTTPException(502, f"{rf.host} cannot be reached: {exc}.")
+    finally:
+        conn.close()
+
+
+@router.post("/api/hardware/{name}/profile/export")
+def export_profile(name: str, request: Request):
+    server = server_for(request, name)
+    need_settings(server, "Exporting a configuration profile")
+    rf = client(server, timeout=40)
+    location = start_task(rf, PROFILE_ACTIONS + "ExportSystemConfiguration", {"ExportFormat": "JSON", "ShareParameters": {"Target": "ALL"}})
+    document = wait_task(rf, location)
+    if not isinstance(document, dict) or "SystemConfiguration" not in document:
+        raise HTTPException(502, "The controller finished the export but did not hand out the profile.")
+    return {"filename": f"{name}-{server.get('service_tag') or 'server'}-profile-{time.strftime('%Y%m%d-%H%M')}.json", "content": json.dumps(document, indent=2)}
+
+
+class ProfileImport(BaseModel):
+    content: str
+
+
+@router.post("/api/hardware/{name}/profile/import")
+def import_profile(name: str, body: ProfileImport, request: Request):
+    server = server_for(request, name)
+    need_settings(server, "Importing a configuration profile")
+    try:
+        parsed = json.loads(body.content)
+    except ValueError:
+        parsed = None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("SystemConfiguration"), dict) or len(body.content) > 5_000_000:
+        raise HTTPException(400, "That file is not a server configuration profile in JSON form. Use a file exported from a server here or from its controller.")
+    rf = client(server, timeout=60)
+    location = start_task(rf, PROFILE_ACTIONS + "ImportSystemConfiguration", {"ImportBuffer": body.content, "ShareParameters": {"Target": "ALL"}, "ShutdownType": "Graceful", "HostPowerState": "On"})
+    answer = wait_task(rf, location, 120)
+    if isinstance(answer, dict) and answer.get("TaskState") == "Exception":
+        raise HTTPException(409, "The controller could not apply the profile: " + "; ".join(m.get("Message") or "" for m in answer.get("Messages") or []))
+    return {"ok": True}
 
 
 # ----------------------------------------------------------- logs, jobs ---

@@ -3,7 +3,9 @@
 // defines functions, which use app.js's helpers ($, esc, api, toast, can, state, store, openDrawer, closeDrawer, made) when called.
 
 const hw = { list: null, sel: null, tab: 'dashboard', logKind: 'sel', data: {}, tabError: '', loadedAt: 0, listAt: 0, busy: false };
-const HW_TABS = [['dashboard', 'Dashboard'], ['system', 'System'], ['storage', 'Storage'], ['logs', 'Logs and jobs']];
+const HW_TABS = [['dashboard', 'Dashboard'], ['system', 'System'], ['storage', 'Storage'], ['config', 'Configuration'], ['bios', 'BIOS'], ['logs', 'Logs and jobs']];
+// While something on the Configuration or BIOS tab is edited and not yet saved, the page is not refreshed under the user.
+['input', 'change'].forEach((kind) => document.addEventListener(kind, (event) => { if (event.target.closest && event.target.closest('#hw-root .hw-edit')) hw.dirty = true; }, true));
 const HW_POWER = {      // action -> label, and a question to ask first when it interrupts the server
   on: ['Power on', ''], shutdown: ['Graceful shutdown', 'Shut the operating system down and power the server off?'],
   restart: ['Restart', 'Restart the server? The operating system is asked to restart where the controller supports it.'],
@@ -33,6 +35,8 @@ async function loadHwTab() {
     if (tab === 'dashboard') hw.data.dashboard = await api(hwPath('/dashboard'));
     else if (tab === 'system') hw.data.system = await api(hwPath('/system'));
     else if (tab === 'storage') hw.data.storage = await api(hwPath('/storage'));
+    else if (tab === 'config') { hw.data.config = await api(hwPath('/config')); hw.order = null; }
+    else if (tab === 'bios') hw.data.bios = await api(hwPath('/bios'));
     else if (kind === 'jobs') hw.data.jobs = await api(hwPath('/jobs'));
     else hw.data[kind] = await api(hwPath('/logs/' + kind));
     hw.tabError = '';
@@ -44,6 +48,7 @@ async function loadHwTab() {
 function renderHardware() {
   // Keep what is being typed (a note) across the page's background refreshes, and fetch again when what is shown got old.
   const typing = document.activeElement && document.activeElement.closest && document.activeElement.closest('#hw-root') && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
+  if (hw.dirty && hw.sel && ['config', 'bios'].includes(hw.tab) && $('#hw-root')) return;      // unsaved edits: leave the page as it is
   if (!hw.busy && state.user && ((hw.sel && Date.now() - hw.loadedAt > 15000) || (!hw.sel && Date.now() - hw.listAt > 20000))) {
     hw.busy = true;
     (hw.sel ? loadHwTab() : loadHardware()).finally(() => { hw.busy = false; if (state.view === 'hardware' && !hw.sel) renderHardware(); });
@@ -76,7 +81,8 @@ function drawHwServer() {
   $('#view-title').textContent = `Server ${hw.sel}`;
   $('#view-actions').innerHTML = '<button data-act="hw-list">&lsaquo; All servers</button>';
   const body = hw.tabError ? `<div class="panel empty"><p class="error" style="margin:0 0 10px">${esc(hw.tabError)}</p><button data-act="hw-reload">Try again</button></div>`
-    : hw.tab === 'dashboard' ? drawHwDashboard() : hw.tab === 'system' ? drawHwSystem() : hw.tab === 'storage' ? drawHwStorage() : drawHwLogs();
+    : hw.tab === 'dashboard' ? drawHwDashboard() : hw.tab === 'system' ? drawHwSystem() : hw.tab === 'storage' ? drawHwStorage()
+      : hw.tab === 'config' ? drawHwConfig() : hw.tab === 'bios' ? drawHwBios() : drawHwLogs();
   $('#view').innerHTML = `<div id="hw-root">
     <div class="panel" style="margin-bottom:16px"><div class="hw-head"><div><strong class="name">${esc(server.name)}</strong>
         <span class="muted">${esc([server.model, server.service_tag, server.controller].filter(Boolean).join(' · '))}</span></div>
@@ -216,6 +222,92 @@ function hwVolumeRedraw() {       // a tick or another RAID level: keep what is 
   drawHwVolumeForm();
 }
 
+function drawHwConfig() {
+  const c = hw.data.config;
+  if (!c) return '<div class="panel empty">Loading...</div>';
+  const manage = can('hardware.manage');
+  const off = manage ? '' : 'disabled';
+  if (!hw.order) hw.order = c.boot.order.map((o) => o.id);
+  const names = Object.fromEntries(c.boot.order.map((o) => [o.id, o.name]));
+  const moved = hw.order.join() !== c.boot.order.map((o) => o.id).join();
+  const box = (title, body) => `<div class="panel box" style="margin-bottom:20px"><div class="box-head"><h2>${title}</h2></div><div class="box-body">${body}</div></div>`;
+  const old = c.changes ? '' : '<p class="muted">This server has an iDRAC8: the boot order, virtual media and configuration profiles are changed on the controller\'s own page for now. One-time boot, the power cap and the asset tag work here.</p>';
+  return `<div class="hw-edit">${old}
+    ${box('Boot', `<div class="row"><label class="field"><span>At the next start only, start from</span><select id="hw-once" ${off}>${c.boot.targets.map((t) => `<option value="${esc(t.id)}" ${t.id === c.boot.once ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select>
+        <div class="hint">Used once, at the next start or restart; after that the normal boot order applies again.</div></label>
+        <div style="align-self:center">${manage ? '<button data-act="hw-once-save">Apply</button>' : ''}</div></div>
+      ${hw.order.length ? `<h3>Boot order</h3>
+        ${hw.order.map((id, i) => `<div class="line-item"><span style="width:22px" class="muted">${i + 1}.</span><span style="flex:1">${esc(names[id] || id)} <span class="muted mono" style="font-size:12px">${esc(id)}</span></span>
+          ${c.changes && manage ? `<button class="small" data-act="hw-order-move" data-id="${i}" data-kind="up" ${i ? '' : 'disabled'} aria-label="Move up">&uarr;</button>
+          <button class="small" data-act="hw-order-move" data-id="${i}" data-kind="down" ${i < hw.order.length - 1 ? '' : 'disabled'} aria-label="Move down">&darr;</button>` : ''}</div>`).join('')}
+        ${c.changes && manage ? `<div class="toolbar"><button class="primary" data-act="hw-order-save" ${moved ? '' : 'disabled'}>Save boot order</button>${moved ? '<button data-act="hw-order-reset">Undo</button>' : ''}</div>
+          <p class="hint">A new boot order is applied by the BIOS at the next restart of the server.</p>` : ''}` : ''}`)}
+    ${box('Power', `<div class="row"><label class="field"><span>Power cap (watts)</span><input type="number" id="hw-cap" min="1" value="${esc(c.power.cap_watts || '')}" placeholder="No cap" ${off}>
+        <div class="hint">The controller slows the processors to keep the server below this. Empty: no cap. Drawing ${hwNum(c.power.watts, 'W')} now${c.power.capacity_watts ? `, the power supplies give ${esc(c.power.capacity_watts)} W` : ''}.</div></label>
+        <label class="field"><span>Power supply redundancy</span><select id="hw-policy" ${off}>${[...new Set([c.power.policy, ...c.power.policies].filter(Boolean))].map((p) => `<option ${p === c.power.policy ? 'selected' : ''}>${esc(p)}</option>`).join('')}</select>
+        <div class="hint">How the two power supplies share the load and what counts as a loss of redundancy.</div></label></div>
+      ${manage ? '<div class="toolbar"><button data-act="hw-power-save">Save power settings</button></div>' : ''}`)}
+    ${box('Virtual media', c.media.length ? `<p class="muted" style="margin-top:0">Gives the server a CD or disk whose content is an image file on the network, for example to install an operating system. The controller fetches the image itself, so the address must be reachable from the controller.</p>
+      ${c.media.map((m) => `<div class="line-item"><span style="width:190px"><strong>${esc(m.name)}</strong><br>${m.inserted ? '<span class="badge online">connected</span>' : '<span class="badge">empty</span>'}</span>
+        ${m.inserted ? `<span class="mono wrap" style="flex:1">${esc(m.image)}</span>${manage ? `<button class="small" data-act="hw-media-eject" data-id="${esc(m.id)}">Disconnect</button>` : ''}`
+          : manage ? `<input data-hw-media="${esc(m.id)}" placeholder="http://10.0.0.5/isos/ubuntu-24.04.iso" aria-label="Image address for ${esc(m.name)}" autocomplete="off" spellcheck="false" style="flex:1">
+            <button class="small" data-act="hw-media-insert" data-id="${esc(m.id)}">Connect</button>` : '<span class="spacer"></span>'}</div>`).join('')}
+      <p class="hint">To start the server from a connected image, choose "Virtual CD/DVD" under Boot above and restart the server.</p>`
+      : `<p class="muted" style="margin:0">${c.changes ? 'This controller reports no virtual drives.' : 'Not available through the portal on iDRAC8.'}</p>`)}
+    ${box('Asset tag', `<div class="row"><label class="field"><span>Asset tag</span><input id="hw-tag" maxlength="63" value="${esc(c.asset_tag)}" autocomplete="off" ${off}><div class="hint">Your own inventory number for this server.</div></label>
+      <div style="align-self:center">${manage ? '<button data-act="hw-tag-save">Save</button>' : ''}</div></div>`)}
+    ${c.changes && manage ? box('Configuration profile', `<p class="muted" style="margin-top:0">All the settings of this server in one file: a backup before changes, or a way to give another server of the same model the same settings.</p>
+      <div class="toolbar" style="margin-top:0"><button data-act="hw-profile-export">Export profile</button>
+        <input type="file" id="hw-profile-file" accept=".json,application/json" hidden><button type="button" data-act="hw-profile-pick">Import profile...</button></div>
+      <p class="hint">Importing changes many settings at once and the controller may restart the server to apply them.</p>`) : ''}</div>`;
+}
+
+function drawHwBios() {
+  const b = hw.data.bios;
+  if (!b) return '<div class="panel empty">Loading...</div>';
+  const edit = b.changes && can('hardware.manage');
+  const groups = [...new Set(b.attributes.map((a) => a.group))];
+  const control = (a) => {
+    const shown = a.has_pending ? a.pending : a.value;
+    if (a.read_only || !edit) return `<span class="${a.read_only ? 'muted' : ''}">${esc((a.options.find((o) => o.id === a.value) || { name: a.value }).name)}</span>`;
+    if (a.kind === 'choice') return `<select data-hw-bios="${esc(a.name)}" data-kind="choice" aria-label="${esc(a.label)}" style="width:auto;min-width:220px">${a.options.map((o) => `<option value="${esc(o.id)}" ${o.id === shown ? 'selected' : ''}>${esc(o.name)}</option>`).join('')}</select>`;
+    return `<input data-hw-bios="${esc(a.name)}" data-kind="${a.kind}" ${a.kind === 'number' ? `type="number" ${a.low !== null && a.low !== undefined ? `min="${esc(a.low)}"` : ''} ${a.high !== null && a.high !== undefined ? `max="${esc(a.high)}"` : ''}` : `maxlength="${esc(a.length || 255)}"`}
+      value="${esc(shown)}" aria-label="${esc(a.label)}" autocomplete="off" spellcheck="false" style="width:auto;min-width:220px">`;
+  };
+  return `<div class="hw-edit">
+    ${b.changes ? '' : '<p class="muted">This server has an iDRAC8: its BIOS settings are shown here and changed on the controller\'s own page for now.</p>'}
+    ${b.pending ? `<div class="panel box" style="margin-bottom:16px"><div class="box-body"><strong>${b.pending} BIOS setting${b.pending === 1 ? ' is' : 's are'} waiting for the next restart.</strong>
+      <span class="muted">Restart the server from its Dashboard to apply ${b.pending === 1 ? 'it' : 'them'}.</span>
+      ${edit ? '<button class="small" data-act="hw-bios-discard" style="margin-left:10px">Discard waiting changes</button>' : ''}</div></div>` : ''}
+    ${groups.map((g) => `<div class="panel box" style="margin-bottom:16px"><div class="box-head"><h2>${esc(g)}</h2></div><div class="table-wrap"><table><thead><tr><th style="width:38%">Setting</th><th>Value</th><th style="width:30%">Now in use</th></tr></thead><tbody>
+      ${b.attributes.filter((a) => a.group === g).map((a) => `<tr><td>${esc(a.label)}<br><span class="muted mono" style="font-size:12px">${esc(a.name)}</span></td><td>${control(a)}</td>
+        <td>${a.has_pending ? `<span class="badge paused">changes at restart</span> <span class="muted">now ${esc((a.options.find((o) => o.id === a.value) || { name: a.value }).name)}</span>` : '<span class="muted">as shown</span>'}</td></tr>`).join('')}</tbody></table></div></div>`).join('')}
+    ${edit ? `<div class="toolbar"><button class="primary" data-act="hw-bios-save">Save changes</button><button data-act="hw-reload">Undo my edits</button></div>
+      <p class="hint">The controller keeps the changes and the BIOS applies them at the next restart of the server. Nothing changes on the running server until then.</p>` : ''}</div>`;
+}
+
+function hwDownload(filename, text) {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+  link.download = filename;
+  document.body.appendChild(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+}
+
+async function hwImportProfile(input) {
+  const file = input.files && input.files[0];
+  input.value = '';
+  if (!file) return;
+  if (file.size > 5000000) { toast('That file is too large to be a configuration profile.', true); return; }
+  const content = await file.text();
+  if (!confirm(`Import "${file.name}" into ${hw.sel}?\n\nThe settings in the file replace the server's settings, and the controller may shut the server down and restart it to apply them.`)) return;
+  try {
+    toast('The controller is applying the profile. This can take a minute.');
+    await api(hwPath('/profile/import'), { method: 'POST', body: { content } });
+    toast('Configuration profile imported.'); hw.dirty = false; await loadHwTab();
+  } catch (err) { toast(err.message, true); }
+}
+
 function drawHwLogs() {
   const kinds = [['sel', 'System event log'], ['lifecycle', 'Lifecycle log'], ['jobs', 'Job queue']];
   const data = hw.data[hw.logKind];
@@ -301,6 +393,7 @@ async function hwStorageSettle() {
 async function hwAction(act, el) {
   const { name, id } = el.dataset;
   const f = store.hwf;
+  if (['hw-open', 'hw-list', 'hw-tab', 'hw-log', 'hw-reload'].includes(act)) hw.dirty = false;      // leaving the tab drops unsaved edits
   try {
     switch (act) {
       case 'hw-add':
@@ -351,6 +444,50 @@ async function hwAction(act, el) {
       case 'hw-job-delete':
         if (!confirm(`Delete job ${id} from the queue of ${hw.sel}?`)) break;
         await api(hwPath('/jobs/' + encodeURIComponent(id)), { method: 'DELETE' }); toast('Job deleted.'); await loadHwTab(); break;
+      case 'hw-once-save':
+        await api(hwPath('/config/boot-once'), { method: 'PUT', body: { target: $('#hw-once').value } });
+        toast($('#hw-once').value === 'None' ? 'The server starts from its normal boot order.' : 'Set for the next start only.'); hw.dirty = false; await loadHwTab(); break;
+      case 'hw-order-move': { const i = Number(id), j = el.dataset.kind === 'up' ? i - 1 : i + 1; [hw.order[i], hw.order[j]] = [hw.order[j], hw.order[i]]; hw.dirty = true; drawHwServer(); break; }
+      case 'hw-order-reset': hw.order = null; hw.dirty = false; drawHwServer(); break;
+      case 'hw-order-save':
+        await api(hwPath('/config/boot-order'), { method: 'PUT', body: { order: hw.order } });
+        toast('Boot order saved. It is applied at the next restart of the server.'); hw.dirty = false; await loadHwTab(); break;
+      case 'hw-power-save': {
+        const cap = $('#hw-cap').value.trim();
+        await api(hwPath('/config/power'), { method: 'PUT', body: { cap_watts: cap ? Number(cap) : null, policy: $('#hw-policy').value || null } });
+        toast('Power settings saved.'); hw.dirty = false; await loadHwTab(); break;
+      }
+      case 'hw-tag-save':
+        await api(hwPath('/config/asset-tag'), { method: 'PUT', body: { value: $('#hw-tag').value } });
+        toast('Asset tag saved.'); hw.dirty = false; await loadHwTab(); break;
+      case 'hw-media-insert': {
+        const url = (document.querySelector(`[data-hw-media="${CSS.escape(id)}"]`) || {}).value || '';
+        await api(hwPath(`/config/media/${encodeURIComponent(id)}/insert`), { method: 'POST', body: { url } });
+        toast('The image is connected.'); hw.dirty = false; await loadHwTab(); break;
+      }
+      case 'hw-media-eject':
+        await api(hwPath(`/config/media/${encodeURIComponent(id)}/eject`), { method: 'POST' });
+        toast('The image is disconnected.'); hw.dirty = false; await loadHwTab(); break;
+      case 'hw-profile-export': {
+        el.disabled = true;
+        try { const made = await api(hwPath('/profile/export'), { method: 'POST' }); hwDownload(made.filename, made.content); toast(`Saved as ${made.filename}.`); } finally { el.disabled = false; }
+        break;
+      }
+      case 'hw-profile-pick': $('#hw-profile-file').onchange = (event) => hwImportProfile(event.target); $('#hw-profile-file').click(); break;
+      case 'hw-bios-save': {
+        const shown = Object.fromEntries(hw.data.bios.attributes.map((a) => [a.name, a.has_pending ? a.pending : a.value]));
+        const changed = {};
+        document.querySelectorAll('[data-hw-bios]').forEach((box) => {
+          const value = box.dataset.kind === 'number' ? Number(box.value) : box.value;
+          if (String(value) !== String(shown[box.dataset.hwBios])) changed[box.dataset.hwBios] = value;
+        });
+        if (!Object.keys(changed).length) { toast('Nothing was changed.'); break; }
+        await api(hwPath('/bios'), { method: 'PUT', body: { attributes: changed } });
+        toast(`${Object.keys(changed).length} BIOS setting${Object.keys(changed).length === 1 ? '' : 's'} saved. Applied at the next restart of the server.`); hw.dirty = false; await loadHwTab(); break;
+      }
+      case 'hw-bios-discard':
+        if (!confirm(`Discard the BIOS changes of ${hw.sel} that are waiting for a restart? A waiting boot order change is discarded too.`)) break;
+        await api(hwPath('/bios/pending'), { method: 'DELETE' }); toast('The waiting changes were discarded.'); hw.dirty = false; await loadHwTab(); break;
       case 'hw-vd-new': {
         const c = hw.data.storage.controllers.find((x) => x.id === id);
         store.hwv = { controller: id, name: '', level: (c.levels.find((l) => l.id === 'RAID1') || c.levels[0] || {}).id || '', drives: [], size: '' };

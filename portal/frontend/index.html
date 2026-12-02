@@ -28,6 +28,9 @@
   <aside class="sidebar" id="sidebar">
     <nav>
       <div class="nav-group"><a href="#dashboard" data-view="dashboard">Dashboard</a></div>
+      <div class="nav-group" data-perm="hardware.view"><h4>Hardware</h4>
+        <a href="#hardware" data-view="hardware" data-perm="hardware.view">Servers</a>
+      </div>
       <div class="nav-group"><h4>Instances</h4>
         <a href="#instances" data-view="instances">Instances</a>
         <a href="#images" data-view="images" data-perm="instances.create">Images</a>
@@ -43,9 +46,6 @@
         <a href="#nodes" data-view="nodes" data-perm="infra.manage">Nodes</a>
         <a href="#storage" data-view="storage" data-perm="infra.manage">Storage</a>
         <a href="#regions" data-view="regions" data-perm="infra.manage">Regions</a>
-      </div>
-      <div class="nav-group" data-perm="hardware.view"><h4>Hardware</h4>
-        <a href="#hardware" data-view="hardware" data-perm="hardware.view">Servers</a>
       </div>
       <div class="nav-group"><h4>Access</h4>
         <a href="#tenants" data-view="tenants" data-perm="access.manage">Tenants</a>
