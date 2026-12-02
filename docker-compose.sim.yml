@@ -14,6 +14,7 @@ x-sim: &sim
   env_file: .env.sim
   volumes:
     - ./scripts/sim:/sim:ro
+    - sim-certs:/certs                       # each simulator keeps its certificate, so the portal still trusts it after a restart
   restart: unless-stopped
   healthcheck:
     disable: true
@@ -25,3 +26,6 @@ services:
   idrac-r750:   { <<: *sim, environment: { SIM_MODEL: r750 } }
   idrac-r750xa: { <<: *sim, environment: { SIM_MODEL: r750xa } }
   idrac-r7625:  { <<: *sim, environment: { SIM_MODEL: r7625 } }
+
+volumes:
+  sim-certs:

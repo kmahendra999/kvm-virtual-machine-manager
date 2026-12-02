@@ -1014,9 +1014,13 @@ if __name__ == "__main__":
     if not PASSWORD:
         raise SystemExit("Set SIM_PASSWORD to the password the simulated iDRAC should accept.")
     seed()
-    folder = tempfile.mkdtemp()
-    key, cert = os.path.join(folder, "key.pem"), os.path.join(folder, "cert.pem")
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650", "-keyout", key, "-out", cert,
-                    "-subj", "/C=US/O=Dell Inc./OU=Remote Access Group/CN=idrac-" + TAG], check=True, capture_output=True)
+    # In SIM_CERT_DIR (or /certs when that folder exists) the certificate is kept across restarts, as a real controller keeps its own;
+    # otherwise a new one is made every start.
+    folder = os.environ.get("SIM_CERT_DIR") or ("/certs" if os.path.isdir("/certs") else tempfile.mkdtemp())
+    os.makedirs(folder, exist_ok=True)
+    key, cert = os.path.join(folder, MODEL + "-key.pem"), os.path.join(folder, MODEL + "-cert.pem")
+    if not (os.path.exists(key) and os.path.exists(cert)):
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650", "-keyout", key, "-out", cert,
+                        "-subj", "/C=US/O=Dell Inc./OU=Remote Access Group/CN=idrac-" + TAG], check=True, capture_output=True)
     print("Simulated %s (%s, firmware %s), service tag %s, https port %d" % (MODEL_NAME, "iDRAC8" if IDRAC8 else "iDRAC9", FIRMWARE, TAG, PORT), flush=True)
     uvicorn.run(app, host="0.0.0.0", port=PORT, ssl_keyfile=key, ssl_certfile=cert, log_level="warning")
