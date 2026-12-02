@@ -205,6 +205,8 @@ ACTIVITY_RULES = [      # method, path pattern, what it is called; {names} come 
     ("DELETE", r"/api/pools/(?P<r>[^/]+)/(?P<x>[^/]+)", lambda g, b: ("Deleted IP pool", f"{g['x']} in region {g['r']}")),
     ("PUT", r"/api/firewall-groups/(?P<x>[^/]+)", lambda g, b: ("Saved firewall group", g["x"])),
     ("DELETE", r"/api/firewall-groups/(?P<x>[^/]+)", lambda g, b: ("Deleted firewall group", g["x"])),
+    ("PUT", r"/api/directories/(?P<x>[^/]+)", lambda g, b: ("Saved Active Directory domain", f"{g['x']} ({b.get('domain')})")),
+    ("DELETE", r"/api/directories/(?P<x>[^/]+)", lambda g, b: ("Deleted Active Directory domain", g["x"])),
     ("POST", r"/api/(?P<k>tenants|regions|keys|scripts)", lambda g, b: (f"Created {g['k'][:-1].replace('key', 'key pair').replace('script', 'startup script')}", str(b.get("name")))),
     ("PUT", r"/api/(?P<k>tenants|scripts)/(?P<x>[^/]+)", lambda g, b: (f"Changed {g['k'][:-1].replace('script', 'startup script')}", g["x"])),
     ("DELETE", r"/api/(?P<k>tenants|regions|keys|scripts)/(?P<x>[^/]+)", lambda g, b: (f"Deleted {g['k'][:-1].replace('key', 'key pair').replace('script', 'startup script')}", g["x"])),
@@ -4644,6 +4646,10 @@ def reset_logo():
         (DATA_DIR / f"logo.{ext}").unlink(missing_ok=True)
     return {"ok": True}
 
+
+import hardware  # noqa: E402  (the Hardware section: physical servers through their iDRAC; it uses what is defined above)
+
+app.include_router(hardware.router)
 
 if SPICE_DIR.is_dir():
     app.mount("/spice", StaticFiles(directory=str(SPICE_DIR)), name="spice")

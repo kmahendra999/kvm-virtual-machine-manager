@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""A small iDRAC simulator for testing the portal's Hardware section without real servers.
+
+It answers the Redfish requests the portal sends, the way an iDRAC8 or iDRAC9 does, and keeps
+state in memory: switching the server off really shows it as off, logs and jobs grow, the
+identify light stays on. It is a test tool written from Dell's published Redfish API; it is
+not a copy of iDRAC and behaviour on a real server must still be checked on a real server.
+
+    SIM_MODEL=r740 SIM_PORT=8443 SIM_USER=root SIM_PASSWORD=... python3 idrac_sim.py
+
+Models: r730 (iDRAC8), r640, r740, r750, r750xa, r7625 (iDRAC9). HTTPS with a self-signed
+certificate that is made at start, like a real iDRAC has.
+"""
+import base64
+import copy
+import hmac
+import os
+import subprocess
+import tempfile
+import threading
+import time
+
+import uvicorn
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse
+
+MODELS = {
+    #          generation, controller firmware, model, BIOS, CPU, sockets, cores, DIMMs x GB, RAID controller, licence
+    "r730":   ("13G", "2.86.86.86", "PowerEdge R730", "2.19.0", "Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz", 2, 14, (8, 16), "PERC H730 Mini", "iDRAC8 Enterprise License"),
+    "r640":   ("14G", "7.00.00.172", "PowerEdge R640", "2.19.1", "Intel(R) Xeon(R) Gold 6248 CPU @ 2.50GHz", 2, 20, (12, 32), "PERC H740P Mini", "iDRAC9 Enterprise License"),
+    "r740":   ("14G", "7.00.00.172", "PowerEdge R740", "2.19.1", "Intel(R) Xeon(R) Gold 6230 CPU @ 2.10GHz", 2, 20, (12, 32), "PERC H740P Mini", "iDRAC9 Datacenter License"),
+    "r750":   ("15G", "7.00.00.172", "PowerEdge R750", "1.12.1", "Intel(R) Xeon(R) Gold 6338 CPU @ 2.00GHz", 2, 32, (16, 32), "PERC H755 Front", "iDRAC9 Datacenter License"),
+    "r750xa": ("15G", "7.00.00.172", "PowerEdge R750xa", "1.12.1", "Intel(R) Xeon(R) Platinum 8358 CPU @ 2.60GHz", 2, 32, (16, 64), "PERC H755 Front", "iDRAC9 Datacenter License"),
+    "r7625":  ("16G", "7.10.30.00", "PowerEdge R7625", "1.6.10", "AMD EPYC 9354 32-Core Processor", 2, 32, (12, 64), "PERC H965i Front", "iDRAC9 Datacenter License"),
+}
+MODEL = os.environ.get("SIM_MODEL", "r740")
+PORT = int(os.environ.get("SIM_PORT", "8443"))
+USER = os.environ.get("SIM_USER", "root")
+PASSWORD = os.environ.get("SIM_PASSWORD", "")
+GEN, FIRMWARE, MODEL_NAME, BIOS, CPU, SOCKETS, CORES, (DIMMS, DIMM_GB), RAID, LICENSE = MODELS[MODEL]
+IDRAC8 = GEN == "13G"
+SERIAL = sum(ord(ch) * (i + 7) for i, ch in enumerate(MODEL))       # the same pretend server on every start
+TAG = "".join("BCDFGHJKLMNPQRSTVWXYZ0123456789"[(SERIAL * (i + 3) * 7919) % 31] for i in range(7))
+RESET_TYPES = ["On", "ForceOff", "ForceRestart", "GracefulShutdown", "PushPowerButton", "Nmi"] + ([] if IDRAC8 else ["GracefulRestart", "PowerCycle"])
+
+lock = threading.Lock()
+state = {"power": "On", "led": False, "asset_tag": "", "boot_target": "None", "boot_enabled": "Disabled",
+         "sel": [], "lc": [], "jobs": [], "next_log": 1, "started": time.time()}
+
+
+CONTROLLER = "RAID.Integrated.1-1"
+RAID_LEVELS = [] if IDRAC8 else ["RAID0", "RAID1", "RAID5", "RAID6", "RAID10"]      # the older controller only shows its storage over Redfish
+GIB = 1024 ** 3
+
+
+def drive_id(bay: int) -> str:
+    return "Disk.Bay.%d:Enclosure.Internal.0-1:%s" % (bay, CONTROLLER)
+
+
+# Eight bays: two SSDs mirrored for the operating system, four disks in a RAID 5 for data, two disks free.
+state["drives"] = {drive_id(bay): {"bay": bay, "bytes": (447 if bay < 2 else 1676) * GIB, "media": "SSD" if bay < 2 else "HDD", "protocol": "SATA" if bay < 2 else "SAS",
+                                   "spare": False, "blink": False} for bay in range(8)}
+state["volumes"] = {
+    "Disk.Virtual.0:" + CONTROLLER: {"name": "OS", "level": "RAID1", "drives": [drive_id(0), drive_id(1)], "bytes": 447 * GIB},
+    "Disk.Virtual.1:" + CONTROLLER: {"name": "Data", "level": "RAID5", "drives": [drive_id(b) for b in range(2, 6)], "bytes": 3 * 1676 * GIB},
+}
+
+
+def usable_bytes(level: str, sizes: list) -> int:
+    """How much room a RAID level leaves, or 0 when that many disks do not fit the level."""
+    count, smallest = len(sizes), min(sizes) if sizes else 0
+    if level == "RAID0" and count >= 1:
+        return smallest * count
+    if level == "RAID1" and count == 2:
+        return smallest
+    if level == "RAID5" and count >= 3:
+        return smallest * (count - 1)
+    if level == "RAID6" and count >= 4:
+        return smallest * (count - 2)
+    if level == "RAID10" and count >= 4 and count % 2 == 0:
+        return smallest * count // 2
+    return 0
+
+
+def now(offset: float = 0) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S-00:00", time.gmtime(time.time() + offset))
+
+
+def log(message: str, severity: str = "OK", message_id: str = "SYS1003", sel: bool = True):
+    entry = {"Id": str(state["next_log"]), "Name": "Log Entry " + str(state["next_log"]), "Created": now(), "Message": message, "Severity": severity,
+             "MessageId": message_id, "EntryType": "Oem" if not sel else "SEL"}
+    state["next_log"] += 1
+    state["lc"].insert(0, entry)
+    if sel:
+        state["sel"].insert(0, dict(entry))
+
+
+def job(name: str, seconds: float = 4, fail: bool = False) -> str:
+    jid = "JID_%012d" % (int(time.time() * 1000) % 10 ** 12)
+    state["jobs"].insert(0, {"Id": jid, "Name": name, "JobState": "Scheduled", "PercentComplete": 0, "Message": "Task successfully scheduled.",
+                             "MessageId": "SYS001", "StartTime": now(), "EndTime": None, "JobType": name.split(":")[0], "_done": time.time() + seconds, "_fail": fail})
+    return jid
+
+
+def tick():
+    """Moves what takes time on a real server: a graceful shutdown, running jobs."""
+    if state.get("_off_at") and time.time() >= state["_off_at"]:
+        state.pop("_off_at")
+        state["power"] = "Off"
+        log("The server power is turned off.", message_id="SYS1001")
+    if state.get("_on_at") and time.time() >= state["_on_at"]:
+        state.pop("_on_at")
+        state["power"] = "On"
+        log("The server power is turned on.", message_id="SYS1000")
+    for j in state["jobs"]:
+        if j["JobState"] in ("Scheduled", "Running"):
+            left = j["_done"] - time.time()
+            if left <= 0:
+                j.update(JobState="Failed" if j["_fail"] else "Completed", PercentComplete=100, EndTime=now(),
+                         Message="Job failed." if j["_fail"] else "Job completed successfully.", MessageId="RED004" if j["_fail"] else "RED001")
+            else:
+                j.update(JobState="Running", PercentComplete=max(1, min(99, int(100 - left * 25))), Message="Job in progress.")
+
+
+def seed():
+    for message, severity, mid in [
+        ("C: boot completed.", "OK", "SYS1003"), ("OEM software event.", "OK", "SEL1500"), ("Fan 1A is inserted.", "OK", "FAN0001"),
+        ("Fan 1A configuration mismatch resolved.", "OK", "HWC2005"), ("The power supplies are redundant.", "OK", "RDU0001"),
+        ("The chassis is closed while the power is on.", "OK", "SEC0031"), ("Drive 0 is installed in disk drive bay 1.", "OK", "PDR1016"),
+        ("Power supply redundancy is lost.", "Critical", "RDU0012"), ("The input power for power supply 2 is lost.", "Critical", "PSU0003"),
+        ("The power input for power supply 2 has been restored.", "OK", "PSU0019"), ("Log cleared.", "OK", "SEL0008")][::-1]:
+        log(message, severity, mid)
+    log("Successfully logged in using root, from 192.168.0.120 and GUI.", message_id="USR0030", sel=False)
+    for index in range(1, 9):
+        job("Firmware Update: BIOS" if index % 3 == 0 else "Export: Server Configuration Profile" if index % 3 == 1 else "Configure: RAID.Integrated.1-1", 0, fail=index == 5)
+        state["jobs"][0]["Id"] = "JID_%012d" % (700000000000 + index * 4711)
+    tick()
+
+
+def ref(path: str) -> dict:
+    return {"@odata.id": path}
+
+
+def status(health: str = "OK", present: bool = True) -> dict:
+    return {"Health": health if present else None, "State": "Enabled" if present else "Absent"}
+
+
+def collection(path: str, members: dict) -> dict:
+    return {"@odata.id": path, "Name": path.rsplit("/", 1)[-1], "Members": [ref(f"{path}/{key}") for key in members], "Members@odata.count": len(members), "_members": members}
+
+
+def mac(n: int) -> str:
+    return "B0:7B:25:%02X:%02X:%02X" % (SERIAL % 256, (SERIAL // 256) % 256, (0x4C + n) % 256)
+
+
+def resources() -> dict:
+    """Every resource of the pretend server, built fresh from the current state."""
+    on = state["power"] == "On"
+    load = 0.35 + 0.1 * ((int(time.time()) // 7) % 5) / 4
+    watts = int((120 + 380 * load) * (SOCKETS / 2)) if on else 14
+    systems, chassis, managers = "/redfish/v1/Systems/System.Embedded.1", "/redfish/v1/Chassis/System.Embedded.1", "/redfish/v1/Managers/iDRAC.Embedded.1"
+    out = {}
+    out["/redfish/v1"] = {"@odata.id": "/redfish/v1", "Id": "RootService", "Name": "Root Service", "RedfishVersion": "1.4.0" if IDRAC8 else "1.17.0",
+                          "Product": "Integrated Dell Remote Access Controller", "Vendor": "Dell",
+                          "Systems": ref("/redfish/v1/Systems"), "Chassis": ref("/redfish/v1/Chassis"), "Managers": ref("/redfish/v1/Managers"),
+                          "UpdateService": ref("/redfish/v1/UpdateService"),
+                          "Oem": {"Dell": {"ServiceTag": TAG, "ManagerMACAddress": mac(0), "IsBranded": 0}}}
+    out["/redfish/v1/Systems"] = collection("/redfish/v1/Systems", {"System.Embedded.1": None})
+    out["/redfish/v1/Chassis"] = collection("/redfish/v1/Chassis", {"System.Embedded.1": None})
+    out["/redfish/v1/Managers"] = collection("/redfish/v1/Managers", {"iDRAC.Embedded.1": None})
+
+    system = {"@odata.id": systems, "Id": "System.Embedded.1", "Name": "System", "Manufacturer": "Dell Inc.", "Model": MODEL_NAME, "SKU": TAG,
+              "SerialNumber": "CN%d" % (7000000000 + SERIAL * 13), "PartNumber": "0%dA%02d" % (SERIAL % 9000 + 1000, SERIAL % 90), "AssetTag": state["asset_tag"],
+              "HostName": "WIN-%s" % TAG if on else "", "PowerState": state["power"], "BiosVersion": BIOS, "SystemType": "Physical",
+              "UUID": "4c4c4544-0042-%04d-8059-c2c04f%06d" % (SERIAL % 10000, SERIAL % 1000000),
+              "Status": {"Health": "OK", "HealthRollup": "OK", "State": "Enabled" if on else "StandbyOffline"},
+              "ProcessorSummary": {"Count": SOCKETS, "Model": CPU, "LogicalProcessorCount": SOCKETS * CORES * 2, "Status": status()},
+              "MemorySummary": {"TotalSystemMemoryGiB": DIMMS * DIMM_GB, "Status": status()},
+              "Boot": {"BootSourceOverrideEnabled": state["boot_enabled"], "BootSourceOverrideTarget": state["boot_target"], "BootSourceOverrideMode": "UEFI",
+                       "BootSourceOverrideTarget@Redfish.AllowableValues": ["None", "Pxe", "Cd", "Hdd", "BiosSetup", "Utilities", "UefiTarget", "SDCard", "UefiHttp"]},
+              "Actions": {"#ComputerSystem.Reset": {"target": systems + "/Actions/ComputerSystem.Reset", "ResetType@Redfish.AllowableValues": RESET_TYPES}},
+              "Processors": ref(systems + "/Processors"), "Memory": ref(systems + "/Memory"), "EthernetInterfaces": ref(systems + "/EthernetInterfaces"),
+              "Oem": {"Dell": {"DellSystem": {"CPURollupStatus": "OK", "SysMemPrimaryStatus": "OK", "StorageRollupStatus": "OK", "FanRollupStatus": "OK", "PSRollupStatus": "OK",
+                                              "TempRollupStatus": "OK", "VoltRollupStatus": "OK", "BatteryRollupStatus": "OK", "IntrusionRollupStatus": "OK",
+                                              "LicensingRollupStatus": "OK", "SystemGeneration": GEN + " Monolithic", "ChassisServiceTag": TAG, "ExpressServiceCode": str(SERIAL * 104729)}}}}
+    if IDRAC8:
+        system["IndicatorLED"] = "Blinking" if state["led"] else "Off"       # the older way to show the identify light
+    else:
+        system["LocationIndicatorActive"] = state["led"]
+    out[systems] = system
+
+    cpus = {"CPU.Socket.%d" % n: {"Id": "CPU.Socket.%d" % n, "Name": "CPU %d" % n, "Socket": "CPU.Socket.%d" % n, "Model": CPU, "Manufacturer": "AMD" if "AMD" in CPU else "Intel",
+                                  "TotalCores": CORES, "TotalThreads": CORES * 2, "MaxSpeedMHz": 4000, "ProcessorType": "CPU", "Status": status()} for n in range(1, SOCKETS + 1)}
+    out[systems + "/Processors"] = collection(systems + "/Processors", cpus)
+    slots = ["A%d" % n for n in range(1, DIMMS // 2 + 1)] + ["B%d" % n for n in range(1, DIMMS // 2 + 1)]
+    dimms = {"DIMM.Socket." + slot: {"Id": "DIMM.Socket." + slot, "Name": "DIMM " + slot, "DeviceLocator": "DIMM " + slot, "CapacityMiB": DIMM_GB * 1024, "MemoryDeviceType": "DDR5" if GEN == "16G" else "DDR4",
+                                     "OperatingSpeedMhz": 4800 if GEN == "16G" else 2933 if GEN != "13G" else 2400, "Manufacturer": "Hynix Semiconductor", "PartNumber": "HMA84GR7CJR4N-XN",
+                                     "SerialNumber": "%08X" % (SERIAL * 97 + i * 131071), "Status": status()} for i, slot in enumerate(slots)}
+    out[systems + "/Memory"] = collection(systems + "/Memory", dimms)
+    nics = {"NIC.Integrated.1-%d-1" % n: {"Id": "NIC.Integrated.1-%d-1" % n, "Name": "System Ethernet Interface", "Description": "Integrated NIC 1 Port %d Partition 1" % n, "MACAddress": mac(n),
+                                          "SpeedMbps": 10000 if n < 3 else 0, "LinkStatus": "LinkUp" if n < 3 and on else "LinkDown", "Status": status()} for n in range(1, 5)}
+    out[systems + "/EthernetInterfaces"] = collection(systems + "/EthernetInterfaces", nics)
+
+    out[chassis] = {"@odata.id": chassis, "Id": "System.Embedded.1", "Name": "Computer System Chassis", "ChassisType": "RackMount", "Manufacturer": "Dell Inc.", "Model": MODEL_NAME,
+                    "SKU": TAG, "SerialNumber": system["SerialNumber"], "PartNumber": system["PartNumber"], "AssetTag": state["asset_tag"], "PowerState": state["power"],
+                    "IndicatorLED": "Blinking" if state["led"] else "Lit", "Status": {"Health": "OK", "HealthRollup": "OK", "State": "Enabled"},
+                    "Thermal": ref(chassis + "/Thermal"), "Power": ref(chassis + "/Power")}
+    inlet = 22 + int(load * 6)
+    temps = [("System Board Inlet Temp", inlet, 3, 43, 47), ("System Board Exhaust Temp", inlet + 14 if on else inlet, 3, 75, 80)] + \
+            [("CPU%d Temp" % n, 38 + int(load * 40) if on else None, 3, 90, 95) for n in range(1, SOCKETS + 1)]
+    out[chassis + "/Thermal"] = {
+        "@odata.id": chassis + "/Thermal", "Id": "Thermal", "Name": "Thermal",
+        "Fans": [{"MemberId": "0x17||Fan.Embedded.%s" % name, "Name": "System Board Fan" + name, "FanName": "System Board Fan" + name, "Reading": 4800 + int(load * 5000) + i * 40 if on else 0,
+                  "ReadingUnits": "RPM", "LowerThresholdCritical": 600, "LowerThresholdNonCritical": 840, "Status": status()} for i, name in enumerate(f"{n}{side}" for n in range(1, 7) for side in "AB")],
+        "Temperatures": [{"MemberId": "iDRAC.Embedded.1#" + name.replace(" ", ""), "Name": name, "ReadingCelsius": reading, "LowerThresholdCritical": low, "UpperThresholdNonCritical": warn,
+                          "UpperThresholdCritical": high, "Status": status(present=reading is not None)} for name, reading, low, warn, high in temps]}
+    out[chassis + "/Power"] = {
+        "@odata.id": chassis + "/Power", "Id": "Power", "Name": "Power",
+        "PowerControl": [{"MemberId": "PowerControl", "Name": "System Power Control", "PowerConsumedWatts": watts, "PowerCapacityWatts": 1500, "PowerAllocatedWatts": 1100,
+                          "PowerLimit": {"LimitInWatts": None, "LimitException": None},
+                          "PowerMetrics": {"AverageConsumedWatts": int(watts * 0.94), "MaxConsumedWatts": int(watts * 1.3), "MinConsumedWatts": int(watts * 0.7), "IntervalInMin": 60}}],
+        "PowerSupplies": [{"MemberId": "PSU.Slot.%d" % n, "Name": "PS%d Status" % n, "Model": "PWR SPLY,750W,RDNT,DELTA", "Manufacturer": "DELL", "PowerCapacityWatts": 750, "LineInputVoltage": 230,
+                           "PowerInputWatts": watts // 2 + 6, "PowerOutputWatts": watts // 2, "FirmwareVersion": "00.1D.7D", "SerialNumber": "CNDED00%05d" % (SERIAL + n), "Status": status()} for n in (1, 2)],
+        "Voltages": [{"MemberId": "iDRAC.Embedded.1#" + name.replace(" ", ""), "Name": name, "ReadingVolts": volts if on or "PS" in name else None, "Status": status(present=on or "PS" in name)}
+                     for name, volts in [("PS1 Voltage 1", 230.0), ("PS2 Voltage 2", 230.0), ("System Board 3.3V A PG", 3.3), ("System Board 5V SWITCH PG", 5.0), ("CPU1 VCORE PG", 1.8), ("CPU2 VCORE PG", 1.8)]],
+        "Redundancy": [{"MemberId": "SystemBoardPSRedundancy", "Name": "System Board PS Redundancy", "Mode": "N+m", "Status": status()}]}
+
+    out[managers] = {"@odata.id": managers, "Id": "iDRAC.Embedded.1", "Name": "Manager", "ManagerType": "BMC", "Model": GEN + " Monolithic", "FirmwareVersion": FIRMWARE,
+                     "DateTime": now(), "Status": status(), "EthernetInterfaces": ref(managers + "/EthernetInterfaces"),
+                     "Actions": {"#Manager.Reset": {"target": managers + "/Actions/Manager.Reset", "ResetType@Redfish.AllowableValues": ["GracefulRestart"]}}}
+    out[managers + "/EthernetInterfaces"] = collection(managers + "/EthernetInterfaces", {"NIC.1": {
+        "Id": "NIC.1", "Name": "Manager Ethernet Interface", "MACAddress": mac(0), "HostName": "idrac-" + TAG, "FQDN": "idrac-" + TAG, "SpeedMbps": 1000,
+        "IPv4Addresses": [{"Address": "100.101.4.%d" % (SERIAL % 200 + 20), "SubnetMask": "255.255.255.0", "Gateway": "100.101.4.1", "AddressOrigin": "Static"}], "Status": status()}})
+    attributes = {"ServerOS.1.HostName": system["HostName"], "ServerOS.1.OSName": "Windows Server 2022" if on else "", "ServerOS.1.OSVersion": "10.0" if on else "",
+                  "ServerPwr.1.PSRedPolicy": "A/B Grid Redundant", "ServerTopology.1.DataCenterName": "", "ServerTopology.1.RackName": "", "ServerTopology.1.RackSlot": "1"}
+    out["/redfish/v1/Managers/System.Embedded.1/Attributes"] = {"@odata.id": "/redfish/v1/Managers/System.Embedded.1/Attributes", "Id": "SystemAttributes", "Attributes": attributes}
+    license_entry = {"Id": "FD00000011364489", "Name": LICENSE, "LicenseDescription": [LICENSE], "LicenseType": "Perpetual" if IDRAC8 else "Production", "LicensePrimaryStatus": "OK",
+                     "EntitlementID": "FD00000011364489", "LicenseInstallDate": "2023-03-20T09:00:00-00:00", "Status": status()}
+    if IDRAC8:
+        out["/redfish/v1/Dell/Managers/iDRAC.Embedded.1/DellLicenseCollection"] = collection("/redfish/v1/Dell/Managers/iDRAC.Embedded.1/DellLicenseCollection", {license_entry["Id"]: license_entry})
+    else:
+        out["/redfish/v1/LicenseService/Licenses"] = collection("/redfish/v1/LicenseService/Licenses", {license_entry["Id"]: license_entry})
+
+    firmware = [("BIOS", BIOS), ("Integrated Dell Remote Access Controller", FIRMWARE), ("Lifecycle Controller", FIRMWARE), (RAID, "51.16.0-5150" if not IDRAC8 else "25.5.9.0001"),
+                ("System CPLD", "1.0.6"), ("Power Supply.Slot.1", "00.1D.7D"), ("Power Supply.Slot.2", "00.1D.7D"),
+                ("Broadcom Gigabit Ethernet BCM5720 - " + mac(1), "22.31.6"), ("Backplane 1", "4.35"), ("Dell OS Driver Pack", "23.03.04")]
+    out["/redfish/v1/UpdateService"] = {"@odata.id": "/redfish/v1/UpdateService", "Id": "UpdateService", "ServiceEnabled": True, "FirmwareInventory": ref("/redfish/v1/UpdateService/FirmwareInventory")}
+    out["/redfish/v1/UpdateService/FirmwareInventory"] = collection("/redfish/v1/UpdateService/FirmwareInventory", {
+        "Installed-%d-%s" % (100 + i, version): {"Id": "Installed-%d-%s" % (100 + i, version), "Name": name, "Version": version, "Updateable": True, "Status": status(),
+                                                 "Oem": {"Dell": {"DellSoftwareInventory": {"InstallationDate": "2023-03-22T10:1%d:00Z" % (i % 10)}}}} for i, (name, version) in enumerate(firmware)})
+
+    storage = systems + "/Storage"
+    used = {d: vid for vid, v in state["volumes"].items() for d in v["drives"]}
+    drives = {}
+    for did, d in state["drives"].items():
+        raid_state = "Online" if did in used else "Spare" if d["spare"] else "Ready"
+        drives[did] = {"Id": did, "Name": "%s 0:1:%d" % ("Solid State Disk" if d["media"] == "SSD" else "Physical Disk", d["bay"]), "CapacityBytes": d["bytes"], "MediaType": d["media"],
+                       "Protocol": d["protocol"], "Manufacturer": "SAMSUNG" if d["media"] == "SSD" else "SEAGATE", "Model": "MZ7LH480HBHQ0D3" if d["media"] == "SSD" else "ST1800MM0129",
+                       "SerialNumber": "S%07X" % (SERIAL * 31 + d["bay"] * 65537), "Revision": "HG58" if d["media"] == "SSD" else "C0A2", "FailurePredicted": False,
+                       "HotspareType": "Global" if d["spare"] else "None", "PredictedMediaLifeLeftPercent": 97 if d["media"] == "SSD" else None, "Status": status(),
+                       "PhysicalLocation": {"PartLocation": {"LocationOrdinalValue": d["bay"], "LocationType": "Slot"}},
+                       "Links": {"Volumes": [ref(f"{storage}/{CONTROLLER}/Volumes/{used[did]}")] if did in used else []},
+                       "Oem": {"Dell": {"DellPhysicalDisk": {"RaidStatus": raid_state, "Slot": d["bay"]}}}}
+        if not IDRAC8:
+            drives[did]["LocationIndicatorActive"] = d["blink"]
+    volumes = {vid: {"Id": vid, "Name": v["name"], "CapacityBytes": v["bytes"], "RAIDType": v["level"], "VolumeType": {"RAID0": "NonRedundant", "RAID1": "Mirrored", "RAID5": "StripedWithParity",
+                                                                                                                      "RAID6": "StripedWithParity", "RAID10": "SpannedMirrors"}[v["level"]],
+                     "Status": status(), "Encrypted": False, "Links": {"Drives": [ref(f"{storage}/{CONTROLLER}/Drives/{d}") for d in v["drives"]]},
+                     "Operations": [{"OperationName": "Background Initialization", "PercentageComplete": 40}] if v.get("_init_until", 0) > time.time() else [],
+                     "Oem": {"Dell": {"DellVirtualDisk": {"StripeSize": "64KB", "ReadCachePolicy": "ReadAhead", "WriteCachePolicy": "WriteBack", "RaidStatus": "Online"}}}}
+               for vid, v in state["volumes"].items()}
+    controller = {"Id": CONTROLLER, "Name": RAID, "Description": "Integrated RAID Controller 1", "Status": {"Health": "OK", "HealthRollup": "OK", "State": "Enabled"},
+                  "StorageControllers": [{"MemberId": CONTROLLER, "Name": RAID, "Model": RAID, "Manufacturer": "DELL", "FirmwareVersion": "25.5.9.0001" if IDRAC8 else "51.16.0-5150",
+                                          "SpeedGbps": 12, "SupportedDeviceProtocols": ["SAS", "SATA"], "SupportedRAIDTypes": RAID_LEVELS, "Status": status()}],
+                  "Drives": [ref(f"{storage}/{CONTROLLER}/Drives/{d}") for d in drives], "Volumes": ref(f"{storage}/{CONTROLLER}/Volumes")}
+    out[storage] = collection(storage, {CONTROLLER: controller})
+    out[f"{storage}/{CONTROLLER}/Drives"] = collection(f"{storage}/{CONTROLLER}/Drives", drives)
+    out[f"{storage}/{CONTROLLER}/Volumes"] = collection(f"{storage}/{CONTROLLER}/Volumes", volumes)
+
+    sel = {e["Id"]: e for e in state["sel"]}
+    lc = {e["Id"]: e for e in state["lc"]}
+    if IDRAC8:      # the older controller keeps its logs under shorter addresses
+        out[managers + "/Logs/Sel"] = collection(managers + "/Logs/Sel", sel)
+        out[managers + "/Logs/Lclog"] = collection(managers + "/Logs/Lclog", lc)
+    else:
+        out[managers + "/LogServices/Sel/Entries"] = collection(managers + "/LogServices/Sel/Entries", sel)
+        out[managers + "/LogServices/Lclog/Entries"] = collection(managers + "/LogServices/Lclog/Entries", lc)
+    out[managers + "/Jobs"] = collection(managers + "/Jobs", {j["Id"]: {k: v for k, v in j.items() if not k.startswith("_")} for j in state["jobs"]})
+    return out
+
+
+def error(code: int, message: str, message_id: str = "IDRAC.2.9.SYS403") -> JSONResponse:
+    return JSONResponse({"error": {"code": "Base.1.12.GeneralError", "message": "A general error has occurred. See ExtendedInfo for more information",
+                                   "@Message.ExtendedInfo": [{"Message": message, "MessageId": message_id, "Severity": "Critical", "Resolution": "Check the request and try again."}]}}, code)
+
+
+def empty() -> Response:
+    return Response(status_code=204)
+
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def sign_in(request: Request, call_next):
+    path = request.url.path.rstrip("/")
+    if path not in ("/redfish/v1", "/redfish"):          # the service root answers without a sign-in, as on a real controller
+        given = request.headers.get("authorization", "")
+        try:
+            user, _, password = base64.b64decode(given.split(" ", 1)[1]).decode().partition(":")
+        except Exception:
+            user = password = ""
+        if not (PASSWORD and user == USER and hmac.compare_digest(password, PASSWORD)):
+            message = "Unable to complete the operation because an invalid username and/or password is entered, and therefore authentication failed."
+            return JSONResponse({"error": {"code": "Base.1.12.GeneralError", "message": message,
+                                           "@Message.ExtendedInfo": [{"Message": message, "MessageId": "IDRAC.2.9.SEC0006", "Severity": "Critical"}]}}, 401,
+                                {"WWW-Authenticate": 'Basic realm="RedfishService"'})
+    return await call_next(request)
+
+
+SYSTEM = "/redfish/v1/Systems/System.Embedded.1"
+MANAGER = "/redfish/v1/Managers/iDRAC.Embedded.1"
+
+
+@app.post(SYSTEM + "/Actions/ComputerSystem.Reset")
+async def reset(request: Request):
+    wanted = (await request.json()).get("ResetType")
+    with lock:
+        tick()
+        on = state["power"] == "On"
+        if wanted not in RESET_TYPES:
+            return error(400, "The value %s for the property ResetType is not in the list of acceptable values." % wanted, "Base.1.12.PropertyValueNotInList")
+        if wanted == "PushPowerButton":
+            wanted = "GracefulShutdown" if on else "On"
+        if wanted == "On" and on:
+            return error(409, "Server is already powered ON.", "IDRAC.2.9.PSU501")
+        if wanted in ("ForceOff", "GracefulShutdown") and not on:
+            return error(409, "Server is already powered OFF.", "IDRAC.2.9.PSU502")
+        if wanted in ("ForceRestart", "GracefulRestart", "PowerCycle", "Nmi") and not on:
+            return error(409, "The server is turned off, so this operation cannot be done.", "IDRAC.2.9.PSU507")
+        state.pop("_off_at", None)
+        state.pop("_on_at", None)
+        if wanted == "On":
+            state["power"] = "On"
+            log("The server power is turned on.", message_id="SYS1000")
+        elif wanted == "ForceOff":
+            state["power"] = "Off"
+            log("The server power is turned off.", message_id="SYS1001")
+        elif wanted == "GracefulShutdown":
+            state["_off_at"] = time.time() + 5          # the operating system needs a moment to shut down
+            log("A graceful shutdown of the operating system was requested.", message_id="SYS1002", sel=False)
+        elif wanted == "Nmi":
+            log("A non-maskable interrupt was sent to the operating system.", "Warning", "SYS1006")
+        else:
+            if wanted == "PowerCycle":
+                state["power"] = "Off"
+                state["_on_at"] = time.time() + 3
+            log("The server was restarted (%s)." % wanted, message_id="SYS1003")
+        if wanted in ("On", "ForceRestart", "GracefulRestart", "PowerCycle") and state["boot_enabled"] == "Once":
+            state.update(boot_enabled="Disabled", boot_target="None")      # a one-time boot choice is used up by the next start
+    return empty()
+
+
+@app.patch(SYSTEM)
+@app.patch("/redfish/v1/Chassis/System.Embedded.1")
+async def change(request: Request):
+    body = await request.json()
+    with lock:
+        if "LocationIndicatorActive" in body:
+            if IDRAC8:
+                return error(400, "The property LocationIndicatorActive is not in the list of valid properties for the resource.", "Base.1.0.PropertyUnknown")
+            state["led"] = bool(body["LocationIndicatorActive"])
+        if "IndicatorLED" in body:
+            if body["IndicatorLED"] not in ("Blinking", "Lit", "Off"):
+                return error(400, "The value %s for the property IndicatorLED is not in the list of acceptable values." % body["IndicatorLED"], "Base.1.12.PropertyValueNotInList")
+            state["led"] = body["IndicatorLED"] == "Blinking"
+        if "AssetTag" in body:
+            state["asset_tag"] = str(body["AssetTag"])[:63]
+        boot = body.get("Boot") or {}
+        if boot:
+            state["boot_target"] = boot.get("BootSourceOverrideTarget", state["boot_target"])
+            state["boot_enabled"] = boot.get("BootSourceOverrideEnabled", "Once")
+        if "LocationIndicatorActive" in body or "IndicatorLED" in body:
+            log("The identify light was turned %s." % ("on" if state["led"] else "off"), message_id="SYS1010", sel=False)
+    return JSONResponse({"Success": {"Message": "Successfully Completed Request"}}, 200) if IDRAC8 else empty()
+
+
+@app.post(MANAGER + "/LogServices/Sel/Actions/LogService.ClearLog")
+@app.post(MANAGER + "/Actions/Oem/DellManager.ClearSel")
+async def clear_sel():
+    with lock:
+        state["sel"].clear()
+        log("Log cleared.", message_id="SEL0008")
+    return empty()
+
+
+@app.delete(MANAGER + "/Jobs/{job_id}")
+async def delete_job(job_id: str):
+    with lock:
+        tick()
+        found = next((j for j in state["jobs"] if j["Id"] == job_id), None)
+        if found is None:
+            return error(404, "Invalid Job ID.", "IDRAC.2.9.SUP011")
+        if found["JobState"] == "Running":
+            return error(409, "The job cannot be deleted while it is running.", "IDRAC.2.9.JCP013")
+        state["jobs"].remove(found)
+    return JSONResponse({"@Message.ExtendedInfo": [{"Message": "The specified job was deleted", "MessageId": "IDRAC.2.9.SUP020"}]}, 200)
+
+
+STORAGE = SYSTEM + "/Storage/" + CONTROLLER
+RAID_SERVICE = SYSTEM + "/Oem/Dell/DellRaidService/Actions/DellRaidService."
+
+
+def accepted(name: str) -> Response:
+    """A storage change is taken as a job; its address comes back in the Location header, as on a real controller."""
+    jid = job("Configure: " + CONTROLLER, 3)
+    return Response(status_code=202, headers={"Location": "/redfish/v1/TaskService/Tasks/" + jid})
+
+
+def read_only() -> JSONResponse:
+    return error(405, "Method not allowed for this resource on this firmware version.", "Base.1.0.ActionNotSupported")
+
+
+@app.post(STORAGE + "/Volumes")
+async def create_volume(request: Request):
+    if IDRAC8:
+        return read_only()
+    body = await request.json()
+    level = body.get("RAIDType") or {"NonRedundant": "RAID0", "Mirrored": "RAID1", "StripedWithParity": "RAID5", "SpannedMirrors": "RAID10"}.get(body.get("VolumeType"))
+    picked = [str(d.get("@odata.id", "")).rsplit("/", 1)[-1] for d in body.get("Drives") or []]
+    with lock:
+        tick()
+        used = {d for v in state["volumes"].values() for d in v["drives"]}
+        if level not in RAID_LEVELS:
+            return error(400, "The RAID level %s is not supported by the controller." % level, "IDRAC.2.9.STOR025")
+        if not picked or any(d not in state["drives"] for d in picked) or len(set(picked)) != len(picked):
+            return error(400, "Unable to complete the operation because one or more physical disks do not exist.", "IDRAC.2.9.STOR026")
+        if any(d in used or state["drives"][d]["spare"] for d in picked):
+            return error(400, "Unable to create the virtual disk because a physical disk is not in the Ready state.", "IDRAC.2.9.STOR028")
+        if len({state["drives"][d]["media"] for d in picked}) > 1:
+            return error(400, "Unable to create the virtual disk because HDD and SSD cannot be mixed in a virtual disk.", "IDRAC.2.9.STOR030")
+        room = usable_bytes(level, [state["drives"][d]["bytes"] for d in picked])
+        if not room:
+            return error(400, "The number of physical disks selected does not match the selected RAID level.", "IDRAC.2.9.STOR029")
+        wanted = int(body.get("CapacityBytes") or room)
+        if not 0 < wanted <= room:
+            return error(400, "The requested size is larger than the room the selected physical disks give.", "IDRAC.2.9.STOR031")
+        number = next(n for n in range(64) if "Disk.Virtual.%d:%s" % (n, CONTROLLER) not in state["volumes"])
+        state["volumes"]["Disk.Virtual.%d:%s" % (number, CONTROLLER)] = {"name": str(body.get("Name") or "Virtual Disk %d" % number)[:15], "level": level, "drives": picked, "bytes": wanted,
+                                                                         "_init_until": time.time() + 8}
+        log("A virtual disk was created on %s." % CONTROLLER, message_id="VDR1", sel=False)
+        return accepted("create")
+
+
+@app.delete(STORAGE + "/Volumes/{volume}")
+async def delete_volume(volume: str):
+    if IDRAC8:
+        return read_only()
+    with lock:
+        tick()
+        if state["volumes"].pop(volume, None) is None:
+            return error(404, "Unable to complete the operation because the virtual disk does not exist.", "IDRAC.2.9.STOR027")
+        log("Virtual disk %s was deleted." % volume, "Warning", "VDR3", sel=False)
+        return accepted("delete")
+
+
+@app.post(STORAGE + "/Volumes/{volume}/Actions/Volume.Initialize")
+async def initialize_volume(volume: str, request: Request):
+    if IDRAC8:
+        return read_only()
+    kind = (await request.json()).get("InitializeType", "Fast")
+    with lock:
+        if volume not in state["volumes"]:
+            return error(404, "Unable to complete the operation because the virtual disk does not exist.", "IDRAC.2.9.STOR027")
+        if kind not in ("Fast", "Slow"):
+            return error(400, "The value %s for the property InitializeType is not in the list of acceptable values." % kind, "Base.1.12.PropertyValueNotInList")
+        state["volumes"][volume]["_init_until"] = time.time() + (6 if kind == "Fast" else 20)
+        return accepted("initialize")
+
+
+@app.post(RAID_SERVICE + "{action}")
+async def raid_service(action: str, request: Request):
+    if IDRAC8:
+        return read_only()
+    target = (await request.json()).get("TargetFQDD")
+    with lock:
+        tick()
+        drive = state["drives"].get(target)
+        if drive is None:
+            return error(400, "Unable to complete the operation because the physical disk %s does not exist." % target, "IDRAC.2.9.STOR026")
+        used = {d for v in state["volumes"].values() for d in v["drives"]}
+        if action in ("BlinkTarget", "UnBlinkTarget"):
+            drive["blink"] = action == "BlinkTarget"
+            return JSONResponse({"@Message.ExtendedInfo": [{"Message": "Successfully Completed Request", "MessageId": "Base.1.12.Success"}]})
+        if action == "AssignSpare":
+            if target in used or drive["spare"]:
+                return error(400, "Unable to assign the physical disk as a hot spare because it is not in the Ready state.", "IDRAC.2.9.STOR032")
+            drive["spare"] = True
+        elif action == "UnassignSpare":
+            if not drive["spare"]:
+                return error(400, "Unable to complete the operation because the physical disk is not a hot spare.", "IDRAC.2.9.STOR033")
+            drive["spare"] = False
+        else:
+            return error(404, "The action %s is not supported by the resource." % action, "Base.1.12.ActionNotSupported")
+        return accepted(action)
+
+
+@app.get("/{path:path}")
+async def read(path: str, request: Request):
+    path = "/" + path.rstrip("/")
+    with lock:
+        tick()
+        tree = resources()
+        found = copy.deepcopy(tree.get(path))
+        if found is None:                                  # a member of a collection: /Collection/<id>
+            parent, _, key = path.rpartition("/")
+            member = (tree.get(parent) or {}).get("_members", {}).get(key)
+            if member is not None:
+                found = dict(copy.deepcopy(member), **{"@odata.id": path})
+    if found is None:
+        return error(404, "Unable to complete the operation because the resource %s entered is not found." % path, "IDRAC.2.9.SYS403")
+    members = found.pop("_members", None)
+    if members is not None and "$expand" in request.url.query and all(member is not None for member in members.values()):
+        found["Members"] = [dict(member, **{"@odata.id": f"{found['@odata.id']}/{key}"}) for key, member in members.items()]
+    return JSONResponse(found)
+
+
+if __name__ == "__main__":
+    if not PASSWORD:
+        raise SystemExit("Set SIM_PASSWORD to the password the simulated iDRAC should accept.")
+    seed()
+    folder = tempfile.mkdtemp()
+    key, cert = os.path.join(folder, "key.pem"), os.path.join(folder, "cert.pem")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650", "-keyout", key, "-out", cert,
+                    "-subj", "/C=US/O=Dell Inc./OU=Remote Access Group/CN=idrac-" + TAG], check=True, capture_output=True)
+    print("Simulated %s (%s, firmware %s), service tag %s, https port %d" % (MODEL_NAME, "iDRAC8" if IDRAC8 else "iDRAC9", FIRMWARE, TAG, PORT), flush=True)
+    uvicorn.run(app, host="0.0.0.0", port=PORT, ssl_keyfile=key, ssl_certfile=cert, log_level="warning")

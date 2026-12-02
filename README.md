@@ -47,6 +47,7 @@ Click the picture to open the video ([docs/video/demo.mp4](docs/video/demo.mp4),
   instance, move an instance to another node.
 - **Images:** built-in cloud images, your own images captured from an instance, uploaded disk images and ISO installers.
 - **Launch options:** several users with passwords, key pairs and sudo, startup scripts, firewall rules, GPU passthrough, storage choice.
+- **Hardware (Dell iDRAC8 and iDRAC9):** add a physical server by the address of its controller; see health, sensors, inventory, logs and jobs, power it on and off, and manage its disks and RAID. Uses Redfish; nothing is installed on the server. A simulator for trying it without hardware is included (`docker-compose.sim.yml`).
 - **Active Directory:** add a domain once (name servers, join account, groups that may sign in); a Windows instance launched with it joins the domain during setup, so domain users sign in and no local users are needed.
 - **Networking:** VLANs per node, IP pools per region with automatic addresses, firewall groups.
 - **Organisation:** regions, nodes, tenants with quotas, users with roles (built-in and custom), per-user scope.
@@ -61,6 +62,8 @@ Click the picture to open the video ([docs/video/demo.mp4](docs/video/demo.mp4),
 | `portal/deploy/install.sh` | Installs the portal as a systemd service on the controller node |
 | `Dockerfile`, `docker-compose.yml` | The portal as a container, with its data in a volume |
 | `scripts/node/provision-vm.sh` | Creates one instance on a node (cloud-init for Linux, unattended setup for Windows) |
+| `portal/backend/hardware.py`, `portal/frontend/hardware.js` | The Hardware section: physical servers through their iDRAC (Redfish) |
+| `scripts/sim/idrac_sim.py` | A small iDRAC simulator for testing the Hardware section without real servers |
 | `scripts/node/setup-vlans.sh` | Creates lab VLAN bridges on a node |
 | `scripts/New-KvmNode.ps1` | Creates a KVM node as a Hyper-V machine on a Windows PC (for a lab) |
 | `scripts/Deploy-Portal.ps1` | Copies the portal to the controller node and restarts it |

@@ -1,0 +1,27 @@
+# Simulated Dell servers for trying the Hardware section without real hardware.
+# Each service is a small iDRAC simulator (scripts/sim/idrac_sim.py) that the portal can add like a real server.
+#
+#   1. Put a password of your choice in a file named .env.sim next to this file:   SIM_PASSWORD=choose-something
+#   2. docker compose -f docker-compose.yml -f docker-compose.sim.yml up -d
+#   3. In the portal: Hardware, Servers, Add a server. Address idrac-r740:8443 (or another name below),
+#      user root, the password from step 1.
+#
+# Stop them again with:  docker compose -f docker-compose.yml -f docker-compose.sim.yml rm -sf idrac-r730 idrac-r640 idrac-r740 idrac-r750 idrac-r750xa idrac-r7625
+# They are test tools: a simulator shows what the portal does, not how a real server behaves.
+x-sim: &sim
+  image: kvm-virtual-machine-manager          # the portal's own image already has everything the simulator needs
+  entrypoint: ["python3", "/sim/idrac_sim.py"]
+  env_file: .env.sim
+  volumes:
+    - ./scripts/sim:/sim:ro
+  restart: unless-stopped
+  healthcheck:
+    disable: true
+
+services:
+  idrac-r730:   { <<: *sim, environment: { SIM_MODEL: r730 } }      # iDRAC8
+  idrac-r640:   { <<: *sim, environment: { SIM_MODEL: r640 } }
+  idrac-r740:   { <<: *sim, environment: { SIM_MODEL: r740 } }
+  idrac-r750:   { <<: *sim, environment: { SIM_MODEL: r750 } }
+  idrac-r750xa: { <<: *sim, environment: { SIM_MODEL: r750xa } }
+  idrac-r7625:  { <<: *sim, environment: { SIM_MODEL: r7625 } }
