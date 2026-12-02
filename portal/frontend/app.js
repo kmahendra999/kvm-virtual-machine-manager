@@ -313,7 +313,7 @@ function render() {
 }
 
 function renderDashboard() {
-  $('#view-title').textContent = 'Dashboard';
+  $('#view-title').textContent = 'KVM dashboard';
   $('#view-actions').innerHTML = '<button class="primary" data-act="launch">Launch instance</button>';
   if (!state.loaded) { $('#view').innerHTML = '<div class="panel empty">Loading...</div>'; return; }
   const online = state.nodes.filter((n) => n.online);
