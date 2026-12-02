@@ -79,6 +79,9 @@ core.ACTIVITY_RULES[:0] = [
     ("POST", r"/api/hardware/(?P<x>[^/]+)/controller/restart", lambda g, b: ("Restarted controller of server", g["x"])),
     ("POST", r"/api/hardware/(?P<x>[^/]+)/support-report", lambda g, b: ("Collected support report of server", g["x"])),
     ("POST", r"/api/hardware/(?P<x>[^/]+)/diagnostics/run", lambda g, b: ("Started diagnostics on server", g["x"])),
+    ("PUT", r"/api/hardware/(?P<x>[^/]+)/settings", lambda g, b: ("Changed controller settings of server", f"{g['x']}: {', '.join(list(b.get('attributes') or {})[:12])}")),
+    ("PUT", r"/api/hardware/(?P<x>[^/]+)/settings/users/(?P<n>[^/]+)", lambda g, b: ("Saved controller account on server", f"{b.get('name')} ({b.get('role')}) on {g['x']}")),
+    ("DELETE", r"/api/hardware/(?P<x>[^/]+)/settings/users/(?P<n>[^/]+)", lambda g, b: ("Removed controller account on server", f"place {g['n']} on {g['x']}")),
     ("POST", r"/api/hardware/(?P<x>[^/]+)/notes", lambda g, b: ("Added a note to server", g["x"])),
     ("DELETE", r"/api/hardware/(?P<x>[^/]+)/notes/(?P<n>[^/]+)", lambda g, b: ("Deleted a note of server", g["x"])),
 ]
@@ -1158,6 +1161,192 @@ def screen(name: str, request: Request, kind: str = "now"):
     if status >= 400 or not picture or len(picture) > 8_000_000 or not re.match(r"^[A-Za-z0-9+/=\s]+$", picture):
         return {"png": "", "none": rf.reason(parsed) if status >= 400 else "The controller has no such picture."}
     return {"png": re.sub(r"\s+", "", picture), "none": ""}
+
+
+# ------------------------------------------------- controller settings ---
+# The controller's own settings. Only the ones listed here are shown and changed; a setting the controller does not
+# report is left out. Two are shown but never changed from the portal, because the portal reaches the server through them.
+IDRAC_ATTRIBUTES = MANAGER + "/Attributes"
+SETTING_GROUPS = [
+    ("network", "Network", "The controller's own network port. A wrong address here cuts the portal off from the server; you then need the server's front panel or console to put it right.", [
+        ("IPv4.1.DHCPEnable", "Get the address automatically (DHCP)", "switch", ""), ("IPv4.1.Address", "IP address", "ip", ""), ("IPv4.1.Netmask", "Subnet mask", "ip", ""),
+        ("IPv4.1.Gateway", "Gateway", "ip", ""), ("IPv4.1.DNS1", "Name server 1", "ip", ""), ("IPv4.1.DNS2", "Name server 2", "ip", ""),
+        ("NIC.1.DNSRacName", "Name of the controller", "text", ""), ("NIC.1.DNSDomainName", "Domain name", "text", ""),
+        ("NIC.1.Selection", "Network port used", ["Dedicated", "LOM1", "LOM2", "LOM3", "LOM4"], "Dedicated: the controller's own port. LOM: shared with a network port of the server."),
+        ("NIC.1.VLanEnable", "VLAN", "switch", ""), ("NIC.1.VLanID", "VLAN ID", "number", "")]),
+    ("services", "Services", "How the controller can be reached.", [
+        ("WebServer.1.Enable", "Web page (HTTPS)", "fixed", "The portal talks to the controller through this, so it is not switched off here."),
+        ("Redfish.1.Enable", "Redfish", "fixed", "The portal talks to the controller through this, so it is not switched off here."),
+        ("WebServer.1.Timeout", "Web session timeout (seconds)", "number", ""), ("SSH.1.Enable", "SSH", "switch", ""), ("SSH.1.Port", "SSH port", "port", ""),
+        ("IPMILan.1.Enable", "IPMI over LAN", "switch", "An older, weaker protocol: leave it off unless a tool needs it."), ("SNMP.1.AgentEnable", "SNMP agent", "switch", ""),
+        ("SNMP.1.AgentCommunity", "SNMP community name", "text", ""), ("VirtualConsole.1.Enable", "Virtual console", "switch", ""), ("Racadm.1.Enable", "Remote RACADM", "switch", "")]),
+    ("time", "Time", "The controller stamps its logs with this time.", [
+        ("NTPConfigGroup.1.NTPEnable", "Set the time from NTP servers", "switch", ""), ("NTPConfigGroup.1.NTP1", "NTP server 1", "text", ""), ("NTPConfigGroup.1.NTP2", "NTP server 2", "text", ""),
+        ("Time.1.Timezone", "Time zone", "text", "For example UTC or Asia/Kolkata.")]),
+    ("alerts", "Alerts", "Where the controller sends a message when the hardware reports a problem.", [
+        ("IPMILan.1.AlertEnable", "Send alerts", "switch", "The main switch: off means no alert leaves the controller."),
+        ("EmailAlert.1.Enable", "E-mail alert", "switch", ""), ("EmailAlert.1.Address", "E-mail address", "text", ""),
+        ("RemoteHosts.1.SMTPServerIPAddress", "Mail server (SMTP)", "text", ""), ("RemoteHosts.1.SMTPPort", "Mail server port", "port", ""),
+        ("SNMPAlert.1.State", "SNMP trap", "switch", ""), ("SNMPAlert.1.Destination", "SNMP trap destination", "text", ""),
+        ("SysLog.1.SysLogEnable", "Remote syslog", "switch", ""), ("SysLog.1.Server1", "Syslog server", "text", ""), ("SysLog.1.Port", "Syslog port", "port", "")]),
+]
+SETTING_KINDS = {name: kind for _g, _t, _h, fields in SETTING_GROUPS for name, _label, kind, _hint in fields}
+SECURITY_STATUS = [("Lockdown.1.SystemLockdown", "System lockdown", "When on, the controller refuses every change to the server's settings."),
+                   ("LDAP.1.Enable", "Sign-in through LDAP", ""), ("ActiveDirectory.1.Enable", "Sign-in through Active Directory", "")]
+ACCOUNT_ROLES = {"Administrator": "Administrator", "Operator": "Operator", "ReadOnly": "Read only", "None": "No access"}
+ACCOUNTS = ("/redfish/v1/AccountService/Accounts", MANAGER + "/Accounts")
+
+
+def certificate_facts(rf: Redfish) -> dict:
+    """What the controller's certificate says, read from the certificate itself."""
+    context = ssl.create_default_context()
+    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+    try:
+        with socket.create_connection((rf.name, rf.port), timeout=rf.timeout) as sock, context.wrap_socket(sock, server_hostname=rf.name) as tls:
+            der = tls.getpeercert(binary_form=True)
+    except OSError:
+        return {}
+    facts = {"fingerprint": hashlib.sha256(der).hexdigest(), "trusted": bool(rf.fingerprint) and secrets.compare_digest(hashlib.sha256(der).hexdigest(), rf.fingerprint)}
+    try:
+        import datetime
+        from cryptography import x509
+        cert = x509.load_der_x509_certificate(der)
+        facts.update(subject=cert.subject.rfc4514_string(), issuer=cert.issuer.rfc4514_string(), self_signed=cert.subject == cert.issuer,
+                     valid_from=cert.not_valid_before.strftime("%Y-%m-%d"), valid_until=cert.not_valid_after.strftime("%Y-%m-%d"),
+                     days_left=(cert.not_valid_after - datetime.datetime.utcnow()).days)
+    except Exception:                          # the library is missing or the certificate is unusual: the fingerprint still tells it apart
+        pass
+    return facts
+
+
+def read_accounts(rf: Redfish) -> tuple:
+    for base in ACCOUNTS:
+        status, parsed = rf.request("GET", base + EXPAND)
+        if status == 200:
+            return base, members(parsed)
+    return ACCOUNTS[0], []
+
+
+@router.get("/api/hardware/{name}/settings")
+def controller_settings(name: str, request: Request):
+    server = server_for(request, name)
+    rf = client(server)
+    got = gather(attributes=lambda: rf.first(IDRAC_ATTRIBUTES, MANAGER + "/Oem/Dell/DellAttributes/iDRAC.Embedded.1"), accounts=lambda: read_accounts(rf)[1], certificate=lambda: certificate_facts(rf))
+    if got["attributes"] is None:
+        raise HTTPException(502, got.get("_error") or "This controller did not hand out its settings.")
+    values = got["attributes"].get("Attributes") or {}
+    groups = []
+    for group, title, about, fields in SETTING_GROUPS:
+        shown = [{"name": attribute, "label": label, "kind": "choice" if isinstance(kind, list) else kind, "value": values[attribute], "hint": hint,
+                  "options": sorted(set(kind) | {values[attribute]}, key=lambda o: (kind + [o]).index(o)) if isinstance(kind, list) else []}
+                 for attribute, label, kind, hint in fields if attribute in values]
+        if shown:
+            groups.append({"id": group, "title": title, "about": about, "fields": shown})
+    users = [{"id": str(a.get("Id") or ""), "name": a.get("UserName") or "", "role": a.get("RoleId") or "None", "enabled": bool(a.get("Enabled")),
+              "portal": bool(a.get("UserName")) and a.get("UserName") == server["user"]} for a in got["accounts"] or [] if str(a.get("Id") or "") != "1"]
+    return {"groups": groups, "users": sorted(users, key=lambda u: int(u["id"]) if u["id"].isdigit() else 0), "roles": [{"id": key, "name": label} for key, label in ACCOUNT_ROLES.items()],
+            "security": [{"label": label, "on": values[attribute] == "Enabled", "hint": hint} for attribute, label, hint in SECURITY_STATUS if attribute in values],
+            "certificate": got["certificate"] or {}, "lockdown": values.get("Lockdown.1.SystemLockdown") == "Enabled"}
+
+
+class SettingsChange(BaseModel):
+    attributes: dict
+
+
+@router.put("/api/hardware/{name}/settings")
+def change_controller_settings(name: str, body: SettingsChange, request: Request):
+    server = server_for(request, name)
+    wanted = {}
+    for attribute, value in (body.attributes or {}).items():
+        kind = SETTING_KINDS.get(attribute)
+        if kind is None or kind == "fixed":
+            raise HTTPException(400, f"'{attribute}' is not a setting the portal changes.")
+        if kind == "switch" or isinstance(kind, list):
+            if value not in (["Enabled", "Disabled"] if kind == "switch" else kind):
+                raise HTTPException(400, f"{attribute}: choose one of the values offered.")
+        elif kind == "ip":
+            try:
+                value = str(core.ipaddress.IPv4Address(str(value).strip()))
+            except ValueError:
+                raise HTTPException(400, f"{attribute}: give a plain IPv4 address, for example 10.20.30.40.")
+        elif kind in ("port", "number"):
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= (65535 if kind == "port" else 100000):
+                raise HTTPException(400, f"{attribute}: give a whole number" + (" between 1 and 65535." if kind == "port" else "."))
+        else:
+            value = str(value).strip()
+            if len(value) > 254 or any(ord(ch) < 32 for ch in value):
+                raise HTTPException(400, f"{attribute}: that text cannot be used.")
+        wanted[attribute] = value
+    if not wanted:
+        raise HTTPException(400, "Nothing to change.")
+    rf = client(server, timeout=40)
+    status, parsed = rf.request("PATCH", IDRAC_ATTRIBUTES, {"Attributes": wanted})
+    if status == 404:
+        status, parsed = rf.request("PATCH", MANAGER + "/Oem/Dell/DellAttributes/iDRAC.Embedded.1", {"Attributes": wanted})
+    done(rf, status, parsed)
+    _summaries.pop(name, None)
+    return {"ok": True, "address_changed": "IPv4.1.Address" in wanted or wanted.get("IPv4.1.DHCPEnable") == "Enabled"}
+
+
+class AccountSpec(BaseModel):
+    name: str
+    role: str = "ReadOnly"
+    enabled: bool = True
+    password: Optional[str] = None             # empty when editing = keep
+
+
+@router.put("/api/hardware/{name}/settings/users/{number}")
+def save_account(name: str, number: str, body: AccountSpec, request: Request):
+    """Creates or changes one account of the controller. The account the portal itself uses stays able to sign in."""
+    server = server_for(request, name)
+    if not re.match(r"^([2-9]|1[0-6])$", number):
+        raise HTTPException(400, "That is not an account place of this controller.")
+    username = body.name.strip()
+    if not re.match(r"^[A-Za-z0-9._@-]{1,16}$", username):
+        raise HTTPException(400, "User name: 1 to 16 letters, digits, '.', '_', '-' or '@'.")
+    if body.role not in ACCOUNT_ROLES:
+        raise HTTPException(400, "Choose a role.")
+    if body.password and (len(body.password) < 8 or len(body.password) > 127 or any(ord(ch) < 33 or ord(ch) > 126 for ch in body.password)):
+        raise HTTPException(400, "Password: 8 to 127 characters, no spaces.")
+    rf = client(server, timeout=40)
+    base, accounts = read_accounts(rf)
+    current = next((a for a in accounts if str(a.get("Id")) == number), None)
+    if current is None:
+        raise HTTPException(404, "That account place does not exist on this controller.")
+    own = bool(current.get("UserName")) and current.get("UserName") == server["user"]
+    if own and (username != server["user"] or not body.enabled or body.role != "Administrator"):
+        raise HTTPException(409, "The portal signs in to this server with this account. It must keep its name, stay enabled and stay an administrator; "
+                                 "to use another account, edit the server in the portal first.")
+    if not current.get("UserName") and not body.password:
+        raise HTTPException(400, "A new account needs a password.")
+    change = {"UserName": username, "RoleId": body.role, "Enabled": body.enabled}
+    if body.password:
+        change["Password"] = body.password
+    done(rf, *rf.request("PATCH", f"{base}/{number}", change))
+    if own and body.password:                  # the portal keeps signing in: it now uses the new password
+        with core._data_lock:
+            servers = load_servers()
+            if name in servers:
+                servers[name]["password"] = body.password
+                save_servers(servers)
+    return {"ok": True}
+
+
+@router.delete("/api/hardware/{name}/settings/users/{number}")
+def remove_account(name: str, number: str, request: Request):
+    server = server_for(request, name)
+    if not re.match(r"^([2-9]|1[0-6])$", number):
+        raise HTTPException(400, "That is not an account place of this controller.")
+    rf = client(server, timeout=40)
+    base, accounts = read_accounts(rf)
+    current = next((a for a in accounts if str(a.get("Id")) == number), None)
+    if current is None or not current.get("UserName"):
+        raise HTTPException(404, "There is no account in that place.")
+    if current.get("UserName") == server["user"]:
+        raise HTTPException(409, "The portal signs in to this server with this account, so it cannot be removed here.")
+    done(rf, *rf.request("PATCH", f"{base}/{number}", {"Enabled": False, "RoleId": "None"}))
+    done(rf, *rf.request("PATCH", f"{base}/{number}", {"UserName": ""}))
+    return {"ok": True}
 
 
 # ----------------------------------------------------------- logs, jobs ---

@@ -47,7 +47,7 @@ Click the picture to open the video ([docs/video/demo.mp4](docs/video/demo.mp4),
   instance, move an instance to another node.
 - **Images:** built-in cloud images, your own images captured from an instance, uploaded disk images and ISO installers.
 - **Launch options:** several users with passwords, key pairs and sudo, startup scripts, firewall rules, GPU passthrough, storage choice.
-- **Hardware (Dell iDRAC8 and iDRAC9):** add a physical server by the address of its controller; see health, sensors, inventory, logs and jobs, power it on and off, and manage its disks and RAID. Uses Redfish; nothing is installed on the server. A simulator for trying it without hardware is included (`docker-compose.sim.yml`).
+- **Hardware (Dell iDRAC8 and iDRAC9):** add a physical server by the address of its controller; see health, sensors, inventory, logs and jobs; power it on and off; manage disks and RAID, boot order, BIOS settings, virtual media and configuration profiles; update firmware, run diagnostics and collect the support report; and change the controller's own network, services, alerts and accounts. Uses Redfish; nothing is installed on the server. A simulator for trying it without hardware is included (`docker-compose.sim.yml`).
 - **Active Directory:** add a domain once (name servers, join account, groups that may sign in); a Windows instance launched with it joins the domain during setup, so domain users sign in and no local users are needed.
 - **Networking:** VLANs per node, IP pools per region with automatic addresses, firewall groups.
 - **Organisation:** regions, nodes, tenants with quotas, users with roles (built-in and custom), per-user scope.

@@ -114,6 +114,45 @@ state["media"] = {"CD": {"image": None, "types": ["CD", "DVD"]}, "RemovableDisk"
 state["exports"] = {}
 
 
+# The controller's own settings ("attributes"): name -> (kind, value). Kinds: switch (Enabled/Disabled), ip, port, text, number low-high, or a list of choices.
+SWITCH = ["Enabled", "Disabled"]
+SETTINGS = {
+    "IPv4.1.Enable": (SWITCH, "Enabled"), "IPv4.1.DHCPEnable": (SWITCH, "Disabled"), "IPv4.1.Address": ("ip", "100.101.4.%d" % (SERIAL % 200 + 20)), "IPv4.1.Netmask": ("ip", "255.255.255.0"),
+    "IPv4.1.Gateway": ("ip", "100.101.4.1"), "IPv4.1.DNS1": ("ip", "100.101.4.5"), "IPv4.1.DNS2": ("ip", "0.0.0.0"), "NIC.1.DNSRacName": ("text", "idrac-" + TAG), "NIC.1.DNSDomainName": ("text", ""),
+    "NIC.1.Selection": (["Dedicated", "LOM1", "LOM2"], "Dedicated"), "NIC.1.VLanEnable": (SWITCH, "Disabled"), "NIC.1.VLanID": ("number 1-4094", 1),
+    "WebServer.1.Enable": (SWITCH, "Enabled"), "WebServer.1.HttpsPort": ("port", 443), "WebServer.1.Timeout": ("number 60-10800", 1800), "SSH.1.Enable": (SWITCH, "Enabled"), "SSH.1.Port": ("port", 22),
+    "IPMILan.1.Enable": (SWITCH, "Disabled"), "SNMP.1.AgentEnable": (SWITCH, "Enabled"), "SNMP.1.AgentCommunity": ("text", "public"), "Redfish.1.Enable": (SWITCH, "Enabled"),
+    "VirtualConsole.1.Enable": (SWITCH, "Enabled"), "Racadm.1.Enable": (SWITCH, "Enabled"),
+    "NTPConfigGroup.1.NTPEnable": (SWITCH, "Disabled"), "NTPConfigGroup.1.NTP1": ("text", ""), "NTPConfigGroup.1.NTP2": ("text", ""), "Time.1.Timezone": ("text", "UTC"),
+    "IPMILan.1.AlertEnable": (SWITCH, "Disabled"), "EmailAlert.1.Enable": (SWITCH, "Disabled"), "EmailAlert.1.Address": ("text", ""), "RemoteHosts.1.SMTPServerIPAddress": ("text", ""),
+    "RemoteHosts.1.SMTPPort": ("port", 25), "SNMPAlert.1.State": (SWITCH, "Disabled"), "SNMPAlert.1.Destination": ("text", ""), "SysLog.1.SysLogEnable": (SWITCH, "Disabled"),
+    "SysLog.1.Server1": ("text", ""), "SysLog.1.Port": ("port", 514),
+    "Lockdown.1.SystemLockdown": (SWITCH, "Disabled"), "LDAP.1.Enable": (SWITCH, "Disabled"), "ActiveDirectory.1.Enable": (SWITCH, "Disabled"), "Users.1.UserName": ("readonly", ""),
+}
+state["settings"] = {name: spec[1] for name, spec in SETTINGS.items()}
+# Sixteen account places as on a real controller; the first is reserved, the second is the built-in administrator.
+state["accounts"] = {str(n): {"name": USER if n == 2 else "", "password": PASSWORD if n == 2 else "", "role": "Administrator" if n == 2 else "None", "enabled": n == 2} for n in range(1, 17)}
+
+
+def setting_problem(name: str, value):
+    """Why a value does not fit a setting, or None."""
+    spec = SETTINGS.get(name)
+    if spec is None:
+        return "The attribute %s is not an attribute of this controller." % name
+    kind = spec[0]
+    if kind == "readonly":
+        return "The attribute %s is read-only and cannot be changed." % name
+    if isinstance(kind, list):
+        return None if value in kind else "The value %s for the attribute %s is not in the list of acceptable values." % (value, name)
+    if kind == "ip":
+        parts = str(value).split(".")
+        return None if len(parts) == 4 and all(p.isdigit() and int(p) < 256 for p in parts) else "The value %s for the attribute %s is not a valid IPv4 address." % (value, name)
+    if kind == "port" or kind.startswith("number"):
+        low, high = (1, 65535) if kind == "port" else map(int, kind.split(" ")[1].split("-"))
+        return None if isinstance(value, int) and not isinstance(value, bool) and low <= value <= high else "The value %s for the attribute %s is out of range (%d-%d)." % (value, name, low, high)
+    return None if isinstance(value, str) and len(value) <= 254 else "The value for the attribute %s is too long." % name
+
+
 # Installed firmware. The BIOS and the controller keep their previous version, to go back to it.
 state["firmware"] = [{"name": name, "version": version, "previous": previous, "key": key} for name, version, previous, key in [
     ("BIOS", BIOS, "2.18.1" if GEN != "16G" else "1.5.8", "bios"), ("Integrated Dell Remote Access Controller", FIRMWARE, "6.10.80.00" if not IDRAC8 else "2.85.85.85", "idrac"),
@@ -337,7 +376,8 @@ def resources() -> dict:
                      "Actions": {"#Manager.Reset": {"target": managers + "/Actions/Manager.Reset", "ResetType@Redfish.AllowableValues": ["GracefulRestart"]}}}
     out[managers + "/EthernetInterfaces"] = collection(managers + "/EthernetInterfaces", {"NIC.1": {
         "Id": "NIC.1", "Name": "Manager Ethernet Interface", "MACAddress": mac(0), "HostName": "idrac-" + TAG, "FQDN": "idrac-" + TAG, "SpeedMbps": 1000,
-        "IPv4Addresses": [{"Address": "100.101.4.%d" % (SERIAL % 200 + 20), "SubnetMask": "255.255.255.0", "Gateway": "100.101.4.1", "AddressOrigin": "Static"}], "Status": status()}})
+        "IPv4Addresses": [{"Address": state["settings"]["IPv4.1.Address"], "SubnetMask": state["settings"]["IPv4.1.Netmask"], "Gateway": state["settings"]["IPv4.1.Gateway"],
+                           "AddressOrigin": "DHCP" if state["settings"]["IPv4.1.DHCPEnable"] == "Enabled" else "Static"}], "Status": status()}})
     attributes = {"ServerOS.1.HostName": system["HostName"], "ServerOS.1.OSName": "Windows Server 2022" if on else "", "ServerOS.1.OSVersion": "10.0" if on else "",
                   "ServerPwr.1.PSRedPolicy": state["ps_policy"], "ServerTopology.1.DataCenterName": "", "ServerTopology.1.RackName": "", "ServerTopology.1.RackSlot": "1"}
     out["/redfish/v1/Managers/System.Embedded.1/Attributes"] = {"@odata.id": "/redfish/v1/Managers/System.Embedded.1/Attributes", "Id": "SystemAttributes", "Attributes": attributes}
@@ -380,6 +420,11 @@ def resources() -> dict:
                        "Actions": {"#VirtualMedia.InsertMedia": {"target": f"{managers}/VirtualMedia/{key}/Actions/VirtualMedia.InsertMedia"},
                                    "#VirtualMedia.EjectMedia": {"target": f"{managers}/VirtualMedia/{key}/Actions/VirtualMedia.EjectMedia"}}} for key, m in state["media"].items()}
         out[managers + "/VirtualMedia"] = collection(managers + "/VirtualMedia", media)
+
+    out[managers + "/Attributes"] = {"@odata.id": managers + "/Attributes", "Id": "iDRACAttributes", "Name": "OEMAttributeRegistry", "Attributes": dict(state["settings"])}
+    out["/redfish/v1/AccountService"] = {"@odata.id": "/redfish/v1/AccountService", "Id": "AccountService", "MinPasswordLength": 8, "Accounts": ref("/redfish/v1/AccountService/Accounts")}
+    out["/redfish/v1/AccountService/Accounts"] = collection("/redfish/v1/AccountService/Accounts", {
+        number: {"Id": number, "Name": "User Account", "UserName": a["name"], "RoleId": a["role"], "Enabled": a["enabled"], "Password": None, "Locked": False} for number, a in state["accounts"].items()})
 
     storage = systems + "/Storage"
     used = {d: vid for vid, v in state["volumes"].items() for d in v["drives"]}
@@ -442,7 +487,8 @@ async def sign_in(request: Request, call_next):
             user, _, password = base64.b64decode(given.split(" ", 1)[1]).decode().partition(":")
         except Exception:
             user = password = ""
-        if not (PASSWORD and user == USER and hmac.compare_digest(password, PASSWORD)):
+        account = next((a for a in state["accounts"].values() if a["name"] and a["name"] == user), None)
+        if not (account and account["enabled"] and account["role"] != "None" and password and hmac.compare_digest(password, account["password"])):
             message = "Unable to complete the operation because an invalid username and/or password is entered, and therefore authentication failed."
             return JSONResponse({"error": {"code": "Base.1.12.GeneralError", "message": message,
                                            "@Message.ExtendedInfo": [{"Message": message, "MessageId": "IDRAC.2.9.SEC0006", "Severity": "Critical"}]}}, 401,
@@ -744,6 +790,54 @@ async def restart_controller(request: Request):
     with lock:
         log("The controller was restarted.", message_id="RAC0182", sel=False)
     return empty()
+
+
+@app.patch(MANAGER + "/Attributes")
+async def change_settings(request: Request):
+    wanted = (await request.json()).get("Attributes") or {}
+    with lock:
+        if not wanted:
+            return error(400, "No attribute was given.", "Base.1.12.MalformedJSON")
+        if state["settings"]["Lockdown.1.SystemLockdown"] == "Enabled" and list(wanted) != ["Lockdown.1.SystemLockdown"]:
+            return error(403, "Unable to complete the operation because the system lockdown mode is enabled.", "IDRAC.2.9.LC079")
+        for name, value in wanted.items():
+            problem = setting_problem(name, value)
+            if problem:
+                return error(400, problem, "Base.1.12.PropertyValueNotInList")
+        state["settings"].update(wanted)
+        log("The controller's settings were changed: %s." % ", ".join(wanted), message_id="RAC1041", sel=False)
+    return JSONResponse({"@Message.ExtendedInfo": [{"Message": "Successfully Completed Request", "MessageId": "Base.1.12.Success"}]})
+
+
+@app.patch("/redfish/v1/AccountService/Accounts/{number}")
+async def change_account(number: str, request: Request):
+    body = await request.json()
+    with lock:
+        account = state["accounts"].get(number)
+        if account is None:
+            return error(404, "Unable to complete the operation because the account does not exist.", "IDRAC.2.9.SYS403")
+        if number == "1":
+            return error(400, "The first account is reserved and cannot be changed.", "IDRAC.2.9.RAC0288")
+        name = body.get("UserName", account["name"])
+        if "UserName" in body and name and any(a["name"] == name for n, a in state["accounts"].items() if n != number):
+            return error(400, "The user name is already in use by another account.", "IDRAC.2.9.RAC0212")
+        if "UserName" in body and name and not __import__("re").match(r"^[A-Za-z0-9._@-]{1,16}$", name):
+            return error(400, "The user name has characters that are not allowed, or is longer than 16 characters.", "IDRAC.2.9.RAC0213")
+        if "Password" in body and body["Password"] is not None and len(str(body["Password"])) < 8:
+            return error(400, "The password does not meet the requirement of at least 8 characters.", "IDRAC.2.9.RAC0298")
+        if "RoleId" in body and body["RoleId"] not in ("Administrator", "Operator", "ReadOnly", "None"):
+            return error(400, "The value for the property RoleId is not in the list of acceptable values.", "Base.1.12.PropertyValueNotInList")
+        if body.get("Enabled") and not (name and (body.get("Password") or account["password"])):
+            return error(400, "An account needs a user name and a password before it can be enabled.", "IDRAC.2.9.RAC0289")
+        account["name"] = name
+        if body.get("Password"):
+            account["password"] = str(body["Password"])
+        account["role"] = body.get("RoleId", account["role"])
+        account["enabled"] = bool(body.get("Enabled", account["enabled"]))
+        if not name:
+            account.update(password="", role="None", enabled=False)
+        log("The account in place %s was changed." % number, message_id="USR0034", sel=False)
+    return JSONResponse({"@Message.ExtendedInfo": [{"Message": "Successfully Completed Request", "MessageId": "Base.1.12.Success"}]})
 
 
 LC_SERVICE = MANAGER + "/Oem/Dell/DellLCService/Actions/DellLCService."

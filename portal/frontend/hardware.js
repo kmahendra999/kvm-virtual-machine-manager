@@ -3,7 +3,7 @@
 // defines functions, which use app.js's helpers ($, esc, api, toast, can, state, store, openDrawer, closeDrawer, made) when called.
 
 const hw = { list: null, sel: null, tab: 'dashboard', logKind: 'sel', data: {}, tabError: '', loadedAt: 0, listAt: 0, busy: false };
-const HW_TABS = [['dashboard', 'Dashboard'], ['system', 'System'], ['storage', 'Storage'], ['config', 'Configuration'], ['bios', 'BIOS'], ['maintenance', 'Maintenance'], ['logs', 'Logs and jobs']];
+const HW_TABS = [['dashboard', 'Dashboard'], ['system', 'System'], ['storage', 'Storage'], ['config', 'Configuration'], ['bios', 'BIOS'], ['maintenance', 'Maintenance'], ['idrac', 'iDRAC settings'], ['logs', 'Logs and jobs']];
 // While something on the Configuration or BIOS tab is edited and not yet saved, the page is not refreshed under the user.
 ['input', 'change'].forEach((kind) => document.addEventListener(kind, (event) => { if (event.target.closest && event.target.closest('#hw-root .hw-edit')) hw.dirty = true; }, true));
 const HW_POWER = {      // action -> label, and a question to ask first when it interrupts the server
@@ -38,6 +38,7 @@ async function loadHwTab() {
     else if (tab === 'config') { hw.data.config = await api(hwPath('/config')); hw.order = null; }
     else if (tab === 'bios') hw.data.bios = await api(hwPath('/bios'));
     else if (tab === 'maintenance') hw.data.maintenance = await api(hwPath('/maintenance'));
+    else if (tab === 'idrac') hw.data.idrac = await api(hwPath('/settings'));
     else if (kind === 'jobs') hw.data.jobs = await api(hwPath('/jobs'));
     else hw.data[kind] = await api(hwPath('/logs/' + kind));
     hw.tabError = '';
@@ -49,7 +50,7 @@ async function loadHwTab() {
 function renderHardware() {
   // Keep what is being typed (a note) across the page's background refreshes, and fetch again when what is shown got old.
   const typing = document.activeElement && document.activeElement.closest && document.activeElement.closest('#hw-root') && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
-  if (hw.dirty && hw.sel && ['config', 'bios'].includes(hw.tab) && $('#hw-root')) return;      // unsaved edits: leave the page as it is
+  if (hw.dirty && hw.sel && ['config', 'bios', 'maintenance', 'idrac'].includes(hw.tab) && $('#hw-root')) return;      // unsaved edits: leave the page as it is
   if (!hw.busy && state.user && ((hw.sel && Date.now() - hw.loadedAt > 15000) || (!hw.sel && Date.now() - hw.listAt > 20000))) {
     hw.busy = true;
     (hw.sel ? loadHwTab() : loadHardware()).finally(() => { hw.busy = false; if (state.view === 'hardware' && !hw.sel) renderHardware(); });
@@ -83,7 +84,7 @@ function drawHwServer() {
   $('#view-actions').innerHTML = '<button data-act="hw-list">&lsaquo; All servers</button>';
   const body = hw.tabError ? `<div class="panel empty"><p class="error" style="margin:0 0 10px">${esc(hw.tabError)}</p><button data-act="hw-reload">Try again</button></div>`
     : hw.tab === 'dashboard' ? drawHwDashboard() : hw.tab === 'system' ? drawHwSystem() : hw.tab === 'storage' ? drawHwStorage()
-      : hw.tab === 'config' ? drawHwConfig() : hw.tab === 'bios' ? drawHwBios() : hw.tab === 'maintenance' ? drawHwMaintenance() : drawHwLogs();
+      : hw.tab === 'config' ? drawHwConfig() : hw.tab === 'bios' ? drawHwBios() : hw.tab === 'maintenance' ? drawHwMaintenance() : hw.tab === 'idrac' ? drawHwIdrac() : drawHwLogs();
   $('#view').innerHTML = `<div id="hw-root">
     <div class="panel" style="margin-bottom:16px"><div class="hw-head"><div><strong class="name">${esc(server.name)}</strong>
         <span class="muted">${esc([server.model, server.service_tag, server.controller].filter(Boolean).join(' · '))}</span></div>
@@ -319,6 +320,58 @@ function drawHwMaintenance() {
       <div class="toolbar" style="margin-top:0"><button class="danger" data-act="hw-idrac-restart">Restart the controller</button></div>`) : ''}</div>`;
 }
 
+function drawHwIdrac() {
+  const s = hw.data.idrac;
+  if (!s) return '<div class="panel empty">Loading...</div>';
+  const edit = can('hardware.manage') && !s.lockdown;
+  const control = (f) => {
+    if (f.kind === 'fixed' || !edit) return `<span class="${f.kind === 'fixed' ? 'muted' : ''}">${f.value === 'Enabled' ? 'On' : f.value === 'Disabled' ? 'Off' : esc(f.value)}</span>`;
+    if (f.kind === 'switch') return `<select data-hw-set="${esc(f.name)}" data-kind="switch" aria-label="${esc(f.label)}" style="width:auto;min-width:120px"><option value="Enabled" ${f.value === 'Enabled' ? 'selected' : ''}>On</option><option value="Disabled" ${f.value === 'Disabled' ? 'selected' : ''}>Off</option></select>`;
+    if (f.kind === 'choice') return `<select data-hw-set="${esc(f.name)}" data-kind="choice" aria-label="${esc(f.label)}" style="width:auto;min-width:160px">${f.options.map((o) => `<option ${o === f.value ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
+    const number = f.kind === 'port' || f.kind === 'number';
+    return `<input data-hw-set="${esc(f.name)}" data-kind="${f.kind}" ${number ? 'type="number" min="1"' : 'maxlength="254"'} value="${esc(f.value)}" aria-label="${esc(f.label)}" autocomplete="off" spellcheck="false" style="width:auto;min-width:240px">`;
+  };
+  const c = s.certificate || {};
+  const free = s.users.find((u) => !u.name);
+  return `<div class="hw-edit">
+    ${s.lockdown ? '<div class="panel box" style="margin-bottom:16px"><div class="box-body"><strong>System lockdown is on.</strong> <span class="muted">The controller refuses changes to its settings until lockdown is switched off on the controller\'s own page.</span></div></div>' : ''}
+    ${s.groups.map((g) => `<div class="panel box" style="margin-bottom:16px"><div class="box-head"><div><h2>${esc(g.title)}</h2><span class="muted">${esc(g.about)}</span></div></div>
+      <div class="table-wrap"><table><tbody>${g.fields.map((f) => `<tr><td style="width:38%">${esc(f.label)}${f.hint ? `<br><span class="muted" style="font-size:12.5px">${esc(f.hint)}</span>` : ''}</td><td>${control(f)}</td></tr>`).join('')}</tbody></table></div></div>`).join('')}
+    ${edit ? `<div class="toolbar"><button class="primary" data-act="hw-set-save">Save changes</button><button data-act="hw-reload">Undo my edits</button></div>
+      <p class="hint">Changes take effect on the controller at once. The server and its operating system are not affected.</p>` : ''}
+    <div class="panel box" style="margin:20px 0"><div class="box-head"><div><h2>Accounts on the controller</h2><span class="muted">Who can sign in to this controller. These are not portal users.</span></div>
+        ${edit && free ? `<button class="small primary" data-act="hw-user-open" data-id="${esc(free.id)}">Add account</button>` : ''}</div>
+      <div class="table-wrap"><table><thead><tr><th>Place</th><th>User name</th><th>Role</th><th>State</th><th></th></tr></thead><tbody>
+      ${s.users.filter((u) => u.name).map((u) => `<tr><td>${esc(u.id)}</td><td><span class="name">${esc(u.name)}</span>${u.portal ? ' <span class="badge online">used by the portal</span>' : ''}</td>
+        <td>${esc((s.roles.find((r) => r.id === u.role) || { name: u.role }).name)}</td><td><span class="badge ${u.enabled ? 'online' : ''}">${u.enabled ? 'enabled' : 'disabled'}</span></td>
+        <td class="actions">${edit ? `<button class="small" data-act="hw-user-open" data-id="${esc(u.id)}">Edit</button>${u.portal ? '' : `<button class="small danger" data-act="hw-user-remove" data-id="${esc(u.id)}" data-name="${esc(u.name)}">Remove</button>`}` : ''}</td></tr>`).join('')
+        || '<tr><td colspan="5" class="muted">The controller reported no accounts.</td></tr>'}</tbody></table></div></div>
+    <div class="hw-grid" style="grid-template-columns:1fr 1fr">
+      <div class="panel box"><div class="box-head"><h2>Certificate</h2></div><div class="box-body">${c.fingerprint ? `<dl class="kv">
+        ${c.subject ? `<dt>Issued to</dt><dd class="wrap">${esc(c.subject)}</dd><dt>Issued by</dt><dd class="wrap">${esc(c.issuer)}${c.self_signed ? ' <span class="muted">(self-signed)</span>' : ''}</dd>
+          <dt>Valid</dt><dd>${esc(c.valid_from)} to ${esc(c.valid_until)} ${c.days_left < 0 ? '<span class="badge offline">expired</span>' : c.days_left < 30 ? `<span class="badge paused">${esc(c.days_left)} days left</span>` : ''}</dd>` : ''}
+        <dt>Fingerprint</dt><dd class="mono" style="font-size:12px">${esc((c.fingerprint.match(/.{1,2}/g) || []).join(':'))}</dd>
+        <dt>Portal</dt><dd>${c.trusted ? '<span class="badge online">the certificate the portal trusts</span>' : '<span class="badge offline">not the certificate the portal trusts</span>'}</dd></dl>
+        <p class="hint" style="margin-bottom:0">A new certificate is installed on the controller's own page. Afterwards, edit the server in the portal and tick the box to trust the new one.</p>` : '<p class="muted" style="margin:0">The certificate could not be read.</p>'}</div></div>
+      <div class="panel box"><div class="box-head"><h2>Security status</h2></div><div class="box-body"><dl class="kv">${s.security.map((x) => `<dt>${esc(x.label)}</dt><dd><span class="badge ${x.on ? 'online' : ''}">${x.on ? 'on' : 'off'}</span>${x.hint ? `<br><span class="muted">${esc(x.hint)}</span>` : ''}</dd>`).join('')}</dl>
+        <p class="hint" style="margin-bottom:0">These are shown only. Lockdown, directory sign-in and two-factor sign-in are set on the controller's own page, because a mistake there can lock everyone out.</p></div></div>
+    </div></div>`;
+}
+
+function drawHwUserForm() {
+  const f = store.hwu;
+  const roles = hw.data.idrac.roles;
+  openDrawer(f.isNew ? 'Add an account on the controller' : `Account ${f.original}`, `<p class="muted" style="margin-top:0">An account on the controller of ${esc(hw.sel)} (place ${esc(f.id)}). It signs in to the controller's own page and tools, not to the portal.</p>
+    ${f.portal ? '<p class="hint">The portal itself signs in with this account, so its name, role and state stay as they are. If you give it a new password here, the portal starts using the new one.</p>' : ''}
+    <div class="row"><label class="field"><span>User name</span><input data-bind="hwu.name" value="${esc(f.name)}" maxlength="16" autocomplete="off" spellcheck="false" autocapitalize="none" ${f.portal ? 'disabled' : ''}></label>
+      <label class="field"><span>Role</span><select data-bind="hwu.role" ${f.portal ? 'disabled' : ''}>${roles.filter((r) => r.id !== 'None').map((r) => `<option value="${esc(r.id)}" ${r.id === f.role ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select>
+        <div class="hint">Administrator: everything. Operator: everything except accounts. Read only: look only.</div></label></div>
+    <label class="field"><span>${f.isNew ? 'Password' : 'New password (optional)'}</span><input type="password" data-bind="hwu.password" autocomplete="new-password"><div class="hint">8 to 127 characters, no spaces.${f.isNew ? '' : ' Leave empty to keep the password.'}</div></label>
+    <div class="line-item"><label><input type="checkbox" data-bind="hwu.enabled" ${f.enabled ? 'checked' : ''} ${f.portal ? 'disabled' : ''}> This account may sign in</label></div>
+    <span class="error" id="hw-error" role="alert"></span>
+    <div class="toolbar"><button class="primary" data-act="hw-user-save">${f.isNew ? 'Add account' : 'Save'}</button><button data-act="close">Cancel</button></div>`);
+}
+
 function hwSaveBlob(filename, blob) {
   const link = document.createElement('a');
   link.href = URL.createObjectURL(blob);
@@ -536,6 +589,35 @@ async function hwAction(act, el) {
       case 'hw-bios-discard':
         if (!confirm(`Discard the BIOS changes of ${hw.sel} that are waiting for a restart? A waiting boot order change is discarded too.`)) break;
         await api(hwPath('/bios/pending'), { method: 'DELETE' }); toast('The waiting changes were discarded.'); hw.dirty = false; await loadHwTab(); break;
+      case 'hw-set-save': {
+        const now = Object.fromEntries(hw.data.idrac.groups.flatMap((g) => g.fields).map((x) => [x.name, x.value]));
+        const changed = {};
+        document.querySelectorAll('[data-hw-set]').forEach((box) => {
+          const value = ['port', 'number'].includes(box.dataset.kind) ? Number(box.value) : box.value;
+          if (String(value) !== String(now[box.dataset.hwSet])) changed[box.dataset.hwSet] = value;
+        });
+        const names = Object.keys(changed);
+        if (!names.length) { toast('Nothing was changed.'); break; }
+        const network = names.some((n) => n.startsWith('IPv4.') || n.startsWith('NIC.1.Selection') || n.startsWith('NIC.1.VLan'));
+        if (network && !confirm(`Change the network settings of the controller of ${hw.sel}?\n\nIf the new settings are wrong, the portal and everyone else lose the connection to this controller, and it can only be put right at the server itself. After a change of address, edit the server in the portal and give the new address.`)) break;
+        const done = await api(hwPath('/settings'), { method: 'PUT', body: { attributes: changed } });
+        toast(done.address_changed ? 'Saved. The controller has a new address: edit the server in the portal and give that address.' : `${names.length} setting${names.length === 1 ? '' : 's'} saved.`);
+        hw.dirty = false; await loadHwTab(); break;
+      }
+      case 'hw-user-open': {
+        const u = hw.data.idrac.users.find((x) => x.id === id);
+        store.hwu = { id, isNew: !u.name, original: u.name, name: u.name, role: u.name ? u.role : 'ReadOnly', enabled: u.name ? u.enabled : true, password: '', portal: u.portal };
+        drawHwUserForm(); break;
+      }
+      case 'hw-user-save': {
+        syncInputs();
+        const u = store.hwu;
+        await api(hwPath('/settings/users/' + encodeURIComponent(u.id)), { method: 'PUT', body: { name: u.name.trim(), role: u.role, enabled: u.enabled, password: u.password || null } });
+        toast(u.isNew ? `Account ${u.name.trim()} added.` : 'Account saved.'); closeDrawer(); store.hwu = null; hw.dirty = false; await loadHwTab(); break;
+      }
+      case 'hw-user-remove':
+        if (!confirm(`Remove the account "${name}" from the controller of ${hw.sel}? It can no longer sign in to the controller.`)) break;
+        await api(hwPath('/settings/users/' + encodeURIComponent(id)), { method: 'DELETE' }); toast(`Account ${name} removed.`); hw.dirty = false; await loadHwTab(); break;
       case 'hw-fw-upload': {
         const file = ($('#hw-fw-file').files || [])[0];
         if (!file) { toast('Choose an update file first.', true); break; }
