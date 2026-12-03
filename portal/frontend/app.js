@@ -315,7 +315,7 @@ function render() {
   if (tenantPicker.dataset.options !== tenantOptions) { tenantPicker.innerHTML = tenantOptions; tenantPicker.dataset.options = tenantOptions; }
   tenantPicker.value = state.tenant || '';
   // Physical servers belong to a region only: on the Hardware pages the Node and Tenant pickers do not apply and are greyed out.
-  const hardwarePage = state.view === 'hardware';
+  const hardwarePage = state.view === 'hardware' || state.view === 'firmware';
   [nodePicker, tenantPicker].forEach((pick) => {
     if (pick.disabled !== hardwarePage) pick.disabled = hardwarePage;
     pick.closest('label').classList.toggle('off', hardwarePage);
@@ -323,7 +323,7 @@ function render() {
   });
   renderJobs();
   const views = { dashboard: renderDashboard, instances: renderInstances, images: renderImages, nodes: renderNodes, networks: renderNetworks,
-    groups: renderGroups, directories: renderDirectories, hardware: renderHardware, alerts: renderAlerts, archive: renderArchive, regions: renderRegions, tenants: renderTenants, users: renderUsers, roles: renderRoles, keys: renderKeys, scripts: renderScripts, storage: renderStorage, security: renderSecurity, portalkey: renderPortalKey, activity: renderActivity, branding: renderBranding, launch: renderLaunch };
+    groups: renderGroups, directories: renderDirectories, hardware: renderHardware, firmware: renderFirmware, alerts: renderAlerts, archive: renderArchive, regions: renderRegions, tenants: renderTenants, users: renderUsers, roles: renderRoles, keys: renderKeys, scripts: renderScripts, storage: renderStorage, security: renderSecurity, portalkey: renderPortalKey, activity: renderActivity, branding: renderBranding, launch: renderLaunch };
   views[state.view]();
   if (!['launch', 'dashboard'].includes(state.view)) $('#view-actions').insertAdjacentHTML('afterbegin', '<button data-act="page-refresh" title="Fetch this page\'s data again">&#8635; Refresh</button>');
 }
@@ -786,13 +786,57 @@ function renderImages() {
 }
 
 // The "Add image or ISO" form. "preset" fills it for a file picked on the Storage page.
-// The operating systems an image can be marked as: "Custom image" first, then the others in their groups.
-function osTypeOptions(chosen) {
-  const types = state.osTypes || [];
-  const option = (t) => `<option value="${esc(t.id)}" ${t.id === chosen ? 'selected' : ''}>${esc(t.label)}</option>`;
-  return types.filter((t) => !t.group).map(option).join('')
-    + [...new Set(types.filter((t) => t.group).map((t) => t.group))].map((g) => `<optgroup label="${esc(g)}">${types.filter((t) => t.group === g).map(option).join('')}</optgroup>`).join('');
+// A dropdown that shows a small mark in front of every name, which a plain <select> cannot do. It keeps its value in a
+// hidden input that carries the same data-bind (and data-redraw) the <select> it replaces would: picking a name fires
+// "change" on that input, so the rest of the page treats it like a select. items: [{ value, label, icon (HTML), group }].
+function iconSelect(bind, items, chosen, attrs = '', label = '') {
+  const current = items.find((i) => i.value === chosen) || items[0] || { value: '', label: '', icon: '' };
+  const option = (i) => `<button type="button" role="option" aria-selected="${i.value === current.value}" class="isel-opt${i.value === current.value ? ' on' : ''}" data-act="isel-pick" data-value="${esc(i.value)}">${i.icon}<bdi>${esc(i.label)}</bdi></button>`;
+  const groups = [...new Set(items.map((i) => i.group || ''))];
+  return `<div class="isel"><input type="hidden" data-bind="${bind}" value="${esc(current.value)}" ${attrs}>
+    <button type="button" class="isel-btn" data-act="isel-toggle" aria-haspopup="listbox" aria-expanded="false" aria-label="${esc(label)}: ${esc(current.label)}">${current.icon}<bdi>${esc(current.label)}</bdi><i class="isel-caret" aria-hidden="true"></i></button>
+    <div class="isel-list" role="listbox" aria-label="${esc(label)}" hidden>${items.length > 12 ? '<input class="isel-filter" placeholder="Type to find a name..." aria-label="Find in the list" autocomplete="off" spellcheck="false">' : ''}
+      ${groups.map((g) => `<div class="isel-set">${g ? `<div class="isel-group">${esc(g)}</div>` : ''}${items.filter((i) => (i.group || '') === g).map(option).join('')}</div>`).join('')}</div></div>`;
 }
+function closeIconSelects() {
+  document.querySelectorAll('.isel-list:not([hidden])').forEach((list) => { list.hidden = true; list.parentElement.querySelector('.isel-btn').setAttribute('aria-expanded', 'false'); });
+}
+function iconSelectAction(act, el) {
+  const box = el.closest('.isel'), list = box.querySelector('.isel-list');
+  if (act === 'isel-toggle') {
+    const open = list.hidden;
+    closeIconSelects();
+    if (open) { list.hidden = false; el.setAttribute('aria-expanded', 'true'); (list.querySelector('.isel-filter') || list.querySelector('.isel-opt.on') || list.querySelector('.isel-opt')).focus(); }
+    return;
+  }
+  const input = box.querySelector('input[type="hidden"]');
+  closeIconSelects();
+  if (input.value !== el.dataset.value) { input.value = el.dataset.value; input.dispatchEvent(new Event('change', { bubbles: true })); } else box.querySelector('.isel-btn').focus();
+}
+document.addEventListener('click', (event) => { if (!event.target.closest || !event.target.closest('.isel')) closeIconSelects(); });
+document.addEventListener('input', (event) => {      // typing in the list's own box narrows the names
+  if (!event.target.classList || !event.target.classList.contains('isel-filter')) return;
+  const words = event.target.value.trim().toLowerCase();
+  event.target.closest('.isel-list').querySelectorAll('.isel-set').forEach((set) => {
+    let shown = 0;
+    set.querySelectorAll('.isel-opt').forEach((opt) => { opt.hidden = !!words && !opt.textContent.toLowerCase().includes(words); if (!opt.hidden) shown++; });
+    set.hidden = !shown;
+  });
+});
+document.addEventListener('keydown', (event) => {
+  const list = document.querySelector('.isel-list:not([hidden])');
+  if (!list) return;
+  if (event.key === 'Escape') { event.stopImmediatePropagation(); const button = list.parentElement.querySelector('.isel-btn'); closeIconSelects(); button.focus(); return; }      // closes the list, not the form behind it
+  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+  event.preventDefault();
+  const options = [...list.querySelectorAll('.isel-opt')].filter((opt) => !opt.hidden && !opt.closest('.isel-set').hidden);
+  const at = options.indexOf(document.activeElement);
+  const next = options[event.key === 'ArrowDown' ? Math.min(options.length - 1, at + 1) : Math.max(0, at - 1)];
+  if (next) next.focus();
+}, true);
+
+// The operating systems an image can be marked as: "Custom image" first, then the others in their groups.
+const osTypeItems = () => (state.osTypes || []).map((t) => ({ value: t.id, label: t.label, group: t.group, icon: osLogo(t.icon, 18) }));
 async function showImageForm(preset = {}) {
   const node = preset.node || (state.nodes.find((n) => n.online) || {}).name;
   if (!node) { toast('No node is online.', true); return; }
@@ -816,11 +860,9 @@ function drawImageForm() {
     <div class="row">
       <label class="field"><span>Type</span><select data-bind="img.kind" data-img-redraw ${img.file ? 'disabled' : ''}>
         <option value="disk" ${iso ? '' : 'selected'}>Disk image (qcow2, img, raw)</option><option value="iso" ${iso ? 'selected' : ''}>ISO installer</option></select></label>
-      <label class="field"><span>Operating system</span><select data-bind="img.os" data-img-redraw aria-describedby="img-os-shown">${osTypeOptions(img.os)}</select></label>
+      <div class="field"><span>Operating system</span>${iconSelect('img.os', osTypeItems(), img.os, 'data-img-redraw', 'Operating system')}
+        <div class="hint">${chosenOs.id === 'custom' ? 'Pick the system to show its mark on the Images and Launch pages.' : `Started as a ${chosenOs.family === 'windows' ? 'Windows' : 'Linux-style'} system.`}</div></div>
     </div>
-    <div class="os-chosen" id="img-os-shown">${osLogo(chosenOs.icon, 34)}<div><strong>${esc(chosenOs.label)}</strong><br>
-      <span class="muted">${chosenOs.id === 'custom' ? 'No particular system. Pick the system from the list above to show its mark on the Images and Launch pages.'
-        : `Shown with this mark on the Images and Launch pages. Started as a ${chosenOs.family === 'windows' ? 'Windows' : 'Linux-style'} system.`}</span></div></div>
     <p class="hint">${iso ? 'An instance launched from an ISO starts the installer: you install the system yourself in the console. Nothing is set up automatically.'
       : 'A disk image must be a ready system that configures itself on first start (a "cloud image" with cloud-init for Linux, a Sysprep image for Windows).'}</p>
     ${img.file ? `<p>File in storage: <code>${esc(img.file)}</code>. It stays where it is; the portal only remembers it as an image.</p>` : `
@@ -1433,8 +1475,9 @@ function drawLaunch() {
       ${section(2, 'Operating system image', '', `<div class="choices">${osNames.map((os) => `<button type="button" class="choice ${os === form.os ? 'selected' : ''}" data-act="pick-os" data-id="${esc(os)}">
           <strong>${osGroupLogo(os, 22)}${esc(os)}</strong><small>${state.images.filter((i) => i.os === os).map((i) => esc(i.version)).join(', ')}</small></button>`).join('')}</div>
         <div class="row" style="margin-top:12px">
-          <label class="field"><span>Version</span><select data-bind="form.image" data-redraw="image">${state.images.filter((i) => i.os === form.os).map((i) => `<option value="${i.id}" ${i.id === form.image ? 'selected' : ''}>${esc(i.label)}${i.custom && i.os_label ? ` (${esc(i.os_label)})` : ''}</option>`).join('')}</select>
-            <div class="hint">${image.custom ? `${imageLogo(image, 18)}` : ''}${esc(image.note)}.${linux ? '' : ' Evaluation media: you activate it with your own licence.'}</div></label>
+          <div class="field"><span>Version</span>${iconSelect('form.image', state.images.filter((i) => i.os === form.os).map((i) => ({ value: i.id, icon: imageLogo(i, 18),
+              label: i.label + (i.custom && i.os_label ? ` (${i.os_label})` : '') })), form.image, 'data-redraw="image"', 'Version')}
+            <div class="hint">${esc(image.note)}.${linux ? '' : ' Evaluation media: you activate it with your own licence.'}</div></div>
         </div>`)}
 
       ${section(3, 'Instance type', '', `<div class="row">
@@ -2126,7 +2169,8 @@ document.addEventListener('click', async (event) => {
   if (!el) return;
   const { act, node, name, id, root } = el.dataset;
   if (el.tagName === 'BUTTON') event.stopPropagation();
-  if (act.startsWith('hw-')) { hwAction(act, el); return; }      // the Hardware section has its own file, hardware.js
+  if (act === 'isel-toggle' || act === 'isel-pick') { iconSelectAction(act, el); return; }
+  if (act.startsWith('hw-') || act.startsWith('fw-')) { hwAction(act, el); return; }      // the Hardware section has its own file, hardware.js
   if (act.startsWith('al-') || act.startsWith('ar-')) { alAction(act, el); return; }      // alerts, notifications and the archive: monitoring.js
   const form = store.form;
   switch (act) {
@@ -2578,8 +2622,8 @@ document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && 
 function route() {
   if (store.form && $('#launch-root')) syncInputs();      // leaving the launch page: remember what was typed, it is there again on return
   const view = location.hash.slice(1);
-  state.view = ['dashboard', 'instances', 'images', 'nodes', 'networks', 'groups', 'directories', 'hardware', 'alerts', 'archive', 'regions', 'tenants', 'users', 'roles', 'keys', 'scripts', 'storage', 'security', 'portalkey', 'activity', 'branding', 'launch'].includes(view) ? view : 'dashboard';
-  const needs = { images: 'instances.create', networks: 'instances.create', groups: 'instances.modify', directories: 'infra.manage', hardware: 'hardware.view', alerts: 'monitoring.manage', archive: 'monitoring.manage', nodes: 'infra.manage', regions: 'infra.manage',
+  state.view = ['dashboard', 'instances', 'images', 'nodes', 'networks', 'groups', 'directories', 'hardware', 'firmware', 'alerts', 'archive', 'regions', 'tenants', 'users', 'roles', 'keys', 'scripts', 'storage', 'security', 'portalkey', 'activity', 'branding', 'launch'].includes(view) ? view : 'dashboard';
+  const needs = { images: 'instances.create', networks: 'instances.create', groups: 'instances.modify', directories: 'infra.manage', hardware: 'hardware.view', firmware: 'hardware.view', alerts: 'monitoring.manage', archive: 'monitoring.manage', nodes: 'infra.manage', regions: 'infra.manage',
     tenants: 'access.manage', users: 'access.manage', roles: 'access.manage', keys: 'instances.create', scripts: 'instances.create', storage: 'infra.manage', security: 'access.manage', portalkey: 'access.manage', activity: 'access.manage', branding: 'access.manage', launch: 'instances.create' }[state.view];
   if (state.me && needs && !can(needs)) state.view = 'dashboard';        // pages this role cannot use
   render();
@@ -2595,6 +2639,7 @@ function loadView() {
   if (view === 'groups') return loadGroups().then(again);
   if (view === 'directories') return loadDirectories().then(again);
   if (view === 'hardware') return loadHardware().then(again);
+  if (view === 'firmware') return loadFirmware().then(again);
   if (view === 'alerts') { al.dirty = false; return loadAlerts().then(again); }
   if (view === 'archive') { ar.dirty = false; return loadArchive().then(again); }
   if (view === 'images') return loadNodeImages();

@@ -851,6 +851,13 @@ FAULT_PARTS = {"Processors": "CPURollupStatus", "Memory": "SysMemPrimaryStatus",
                "Temperatures": "TempRollupStatus", "Voltages": "VoltRollupStatus", "Batteries": "BatteryRollupStatus", "Intrusion": "IntrusionRollupStatus"}
 
 
+@app.get("/sim/fault")
+async def pretended_faults():
+    """Not part of a real controller: says that this is a simulator and which faults it pretends now."""
+    with lock:
+        return JSONResponse({"simulator": True, "parts": list(FAULT_PARTS), "faults": state.get("faults") or {}, "inlet": state.get("inlet")})
+
+
 @app.post("/sim/fault")
 async def pretend_fault(request: Request):
     """Not part of a real controller: makes the simulated server report a fault, to try alerts and the health pages.

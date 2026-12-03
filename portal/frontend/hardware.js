@@ -64,14 +64,29 @@ function renderHardware() {
   if (hw.sel) drawHwServer(); else drawHwList();
 }
 
+const HW_BOOT = { Pxe: 'Network (PXE)', Cd: 'Virtual CD/DVD', Hdd: 'Hard disk', BiosSetup: 'BIOS setup', None: 'Normal boot order' };
+const hwScope = () => (hw.list || []).filter((s) => !state.region || s.region === state.region);
+
 function drawHwList() {
   $('#view-title').textContent = 'Servers';
   $('#view-actions').innerHTML = '<button class="primary" data-act="hw-add" data-perm="hardware.manage">Add a server</button>';
   const list = hw.list;
-  const inScope = (list || []).filter((s) => !state.region || s.region === state.region);
-  $('#view').innerHTML = `<div id="hw-root"><p class="muted" style="margin-top:0">Physical servers, managed through their own controller (Dell iDRAC) over the network. Nothing is installed on the server: the portal reads its health, sensors, logs and inventory, and can power it on and off.</p>
-    <div class="panel table-wrap"><table><thead><tr><th>Name</th><th>Health</th><th>Power</th><th>Model</th><th>Service tag</th><th>Controller</th><th>Address</th><th>Region</th><th>KVM node</th><th></th></tr></thead>
-    <tbody>${!list ? '<tr><td colspan="10" class="muted">Loading...</td></tr>' : inScope.map((s) => `<tr class="clickable" data-act="hw-open" data-name="${esc(s.name)}">
+  const inScope = hwScope();
+  const operate = can('hardware.operate'), manage = can('hardware.manage');
+  hw.picked = new Set([...(hw.picked || [])].filter((n) => inScope.some((s) => s.name === n)));      // a server that left the list is no longer chosen
+  const picked = hw.picked, what = ($('#hw-bulk-what') || {}).value || '';
+  const bulk = operate && picked.size ? `<div class="hw-bulk" role="group" aria-label="Action on the chosen servers"><strong>${picked.size} server${picked.size === 1 ? '' : 's'} chosen</strong>
+      <select id="hw-bulk-what" aria-label="What to do on the chosen servers" style="width:auto"><option value="">Choose what to do...</option>
+        <optgroup label="Power">${Object.entries(HW_POWER).filter(([key]) => key !== 'nmi').map(([key, v]) => `<option value="power:${key}">${v[0]}</option>`).join('')}</optgroup>
+        <optgroup label="Identify light"><option value="led:on">Blink the identify light</option><option value="led:off">Stop the identify light</option></optgroup>
+        ${manage ? `<optgroup label="At the next start only, start from">${Object.entries(HW_BOOT).map(([key, label]) => `<option value="boot:${key}">${label}</option>`).join('')}</optgroup>
+        <optgroup label="Maintenance"><option value="firmware">Update firmware from the catalogue...</option><option value="settings">Change controller settings...</option></optgroup>` : ''}</select>
+      <button class="small primary" data-act="hw-bulk-go">Apply</button><button class="small" data-act="hw-pick-none">Clear the choice</button></div>` : '';
+  $('#view').innerHTML = `<div id="hw-root"><p class="muted" style="margin-top:0">Physical servers, managed through their own controller (Dell iDRAC) over the network. Nothing is installed on the server: the portal reads its health, sensors, logs and inventory, and can power it on and off.${operate && inScope.length > 1 ? ' Tick servers to do one thing on several at once.' : ''}</p>
+    ${bulk}
+    <div class="panel table-wrap"><table><thead><tr>${operate ? `<th style="width:36px" data-act="hw-pick-all"><input type="checkbox" style="width:auto;margin:0" aria-label="Choose all servers" ${inScope.length && picked.size === inScope.length ? 'checked' : ''}></th>` : ''}<th>Name</th><th>Health</th><th>Power</th><th>Model</th><th>Service tag</th><th>Controller</th><th>Address</th><th>Region</th><th>KVM node</th><th></th></tr></thead>
+    <tbody>${!list ? '<tr><td colspan="11" class="muted">Loading...</td></tr>' : inScope.map((s) => `<tr class="clickable" data-act="hw-open" data-name="${esc(s.name)}">
+      ${operate ? `<td data-act="hw-pick" data-name="${esc(s.name)}"><input type="checkbox" style="width:auto;margin:0" aria-label="Choose ${esc(s.name)}" ${picked.has(s.name) ? 'checked' : ''}></td>` : ''}
       <td><span class="name">${esc(s.name)}</span>${s.host_name ? `<br><span class="muted">${esc(s.host_name)}</span>` : ''}</td>
       <td>${s.online ? hwHealth(s.health) : `<span class="badge offline" title="${esc(s.error || '')}">Not reachable</span>`}</td>
       <td>${s.online ? hwPowerBadge(s.power) : '-'}</td>
@@ -80,7 +95,102 @@ function drawHwList() {
       <td class="mono">${esc(s.host)}</td><td>${esc(s.region)}</td><td>${esc(s.node || '-')}</td>
       <td class="actions"><button class="small" data-act="hw-edit" data-name="${esc(s.name)}" data-perm="hardware.manage">Edit</button>
         <button class="small danger" data-act="hw-remove" data-name="${esc(s.name)}" data-perm="hardware.manage">Remove</button></td>
-    </tr>`).join('') || `<tr><td colspan="10" class="muted">${list.length ? 'No server in this region.' : 'No server yet. Add one with the address of its iDRAC.'}</td></tr>`}</tbody></table></div></div>`;
+    </tr>`).join('') || `<tr><td colspan="11" class="muted">${list.length ? 'No server in this region.' : 'No server yet. Add one with the address of its iDRAC.'}</td></tr>`}</tbody></table></div></div>`;
+  if (what && $('#hw-bulk-what')) $('#hw-bulk-what').value = what;
+}
+
+// ------------------------------------------------ many servers at once ---
+// Sends one action for the chosen servers and shows, server by server, how it went.
+async function hwBulkRun(label, servers, body, button) {
+  if (button) button.disabled = true;
+  let done;
+  try { done = await api('/hardware/bulk', { method: 'POST', body: { servers, ...body } }); } finally { if (button) button.disabled = false; }
+  openDrawer(label, `<p style="margin-top:0"><strong>${done.ok} of ${done.results.length} done</strong>${done.failed ? `, <span class="error">${done.failed} not done</span>` : ''}.</p>
+    <ul class="hw-results">${done.results.map((r) => `<li><span class="name">${esc(r.server)}</span><span class="badge ${r.ok ? 'online' : 'offline'}">${r.ok ? 'done' : 'not done'}</span><span>${esc(r.detail === 'done' ? '' : r.detail)}</span></li>`).join('')}</ul>
+    ${body.action === 'firmware' ? '<p class="hint">A firmware update runs as a job on each controller: follow it on the page of each server under Logs and jobs, Job queue.</p>' : ''}
+    <div class="toolbar"><button class="primary" data-act="close">Close</button></div>`);
+  await loadHardware(true);
+  if (state.view === 'hardware' && !hw.sel) drawHwList();
+}
+
+function drawHwBulkFirmware() {
+  const b = store.hwb;
+  openDrawer('Update firmware on several servers', `<p class="muted" style="margin-top:0">The file is sent to the controller of each chosen server. Every controller checks by itself that the file fits its server and refuses it otherwise, so a file for another model does no harm.</p>
+    <p><strong>${b.servers.length} server${b.servers.length === 1 ? '' : 's'}:</strong> ${esc(b.servers.join(', '))}</p>
+    ${b.files.length ? `<label class="field"><span>Update file from the catalogue</span><select id="hw-bulk-fw">${b.files.map((f) => `<option value="${esc(f.id)}">${esc([f.component, f.version].filter(Boolean).join(' ') || f.filename)} (${esc(f.filename)}${f.models ? ', for ' + esc(f.models) : ''})</option>`).join('')}</select></label>`
+      : '<p class="error">The firmware catalogue is empty. Add an update file under Hardware, Firmware catalogue first.</p>'}
+    <p class="hint">Do not power the servers off while a firmware job runs. Some components are updated at the next restart.</p>
+    <span class="error" id="hw-error" role="alert"></span>
+    <div class="toolbar">${b.files.length ? '<button class="primary" data-act="hw-bulk-fw-go">Start the update</button>' : ''}<button data-act="close">Cancel</button></div>`);
+}
+
+function drawHwBulkSettings() {
+  const b = store.hwb;
+  const control = (f) => {
+    const attrs = `data-hw-bulk-set="${esc(f.name)}" data-kind="${esc(f.kind)}" aria-label="${esc(f.label)}"`;
+    if (f.kind === 'switch') return `<select ${attrs} style="width:auto"><option value="Enabled" ${f.value === 'Enabled' ? 'selected' : ''}>On</option><option value="Disabled" ${f.value === 'Disabled' ? 'selected' : ''}>Off</option></select>`;
+    if (f.kind === 'choice') return `<select ${attrs} style="width:auto">${f.options.map((o) => `<option ${o === f.value ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
+    return `<input ${attrs} ${f.kind === 'port' || f.kind === 'number' ? 'type="number" min="1"' : 'maxlength="254"'} value="${esc(f.value)}" autocomplete="off" spellcheck="false" style="width:auto;min-width:200px">`;
+  };
+  const shared = (f) => f.kind !== 'fixed' && !f.name.startsWith('IPv4.') && !f.name.startsWith('NIC.');      // the address of a controller is its own
+  openDrawer('Change controller settings on several servers', `<p class="muted" style="margin-top:0">Tick the settings to change and give their new value. Only the ticked ones are sent, to the controller of every chosen server. The values shown are those of ${esc(b.servers[0])}.</p>
+    <p><strong>${b.servers.length} server${b.servers.length === 1 ? '' : 's'}:</strong> ${esc(b.servers.join(', '))}</p>
+    ${b.settings.groups.filter((g) => g.fields.some(shared)).map((g) => `<h3>${esc(g.title)}</h3>${g.fields.filter(shared).map((f) => `<div class="line-item">
+      <label style="flex:1;display:flex;gap:8px;align-items:center;font-weight:400"><input type="checkbox" style="width:auto;margin:0" data-hw-bulk-tick="${esc(f.name)}">${esc(f.label)}</label>${control(f)}</div>`).join('')}`).join('')}
+    <p class="hint">Network settings (address, VLAN) differ per server and are changed on each server's own page. Servers with an iDRAC8 refuse settings changes here.</p>
+    <span class="error" id="hw-error" role="alert"></span>
+    <div class="toolbar"><button class="primary" data-act="hw-bulk-set-go">Change on all chosen servers</button><button data-act="close">Cancel</button></div>`);
+}
+
+// ---------------------------------------------------- firmware catalogue ---
+const fw = { list: null, loadedAt: 0, busy: false, error: '' };
+const fwSize = (bytes) => (bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`);
+
+async function loadFirmware() {
+  try { fw.list = await api('/firmware'); fw.error = ''; } catch (err) { fw.error = err.message; }
+  fw.loadedAt = Date.now();
+}
+
+function renderFirmware() {
+  $('#view-title').textContent = 'Firmware catalogue';
+  $('#view-actions').innerHTML = '<button class="primary" data-act="fw-add" data-perm="hardware.manage">Add an update file</button>';
+  if (!fw.busy && state.user && Date.now() - fw.loadedAt > 30000) { fw.busy = true; loadFirmware().finally(() => { fw.busy = false; if (state.view === 'firmware') renderFirmware(); }); }
+  if (!fw.list) { $('#view').innerHTML = `<div class="panel empty">${fw.error ? esc(fw.error) : 'Loading...'}</div>`; return; }
+  $('#view').innerHTML = `<p class="muted" style="margin-top:0">Dell update files kept in the portal. Add a file once, then pick it on a server's Maintenance page or for several servers at once from the Servers list, instead of uploading it again for every server. The files stay on this system, in the portal's data folder.</p>
+    <div class="panel table-wrap"><table><thead><tr><th>Component</th><th>Version</th><th>File</th><th>For models</th><th>Notes</th><th>Size</th><th>Added</th><th></th></tr></thead><tbody>
+    ${fw.list.map((f) => `<tr><td class="name">${esc(f.component || '-')}</td><td class="mono">${esc(f.version || '-')}</td><td class="mono wrap" style="font-size:12.5px">${esc(f.filename)}</td><td>${esc(f.models || 'not said')}</td><td class="wrap">${esc(f.notes || '')}</td>
+      <td class="nowrap">${fwSize(f.size)}</td><td class="nowrap">${esc(f.created || '')}${f.created_by ? `<br><span class="muted">${esc(f.created_by)}</span>` : ''}</td>
+      <td class="actions"><button class="small danger" data-act="fw-delete" data-id="${esc(f.id)}" data-name="${esc(f.filename)}" data-perm="hardware.manage">Delete</button></td></tr>`).join('')
+      || '<tr><td colspan="8" class="muted">No update file yet. Download the files for your server models from Dell\'s support site, then add them here.</td></tr>'}</tbody></table></div>`;
+}
+
+function drawFwAdd() {
+  openDrawer('Add an update file', `<p class="muted" style="margin-top:0">A Dell update file for a server component, as downloaded from Dell's support site (a name such as BIOS_XXXXX_WN64_2.20.1.EXE).</p>
+    <label class="field"><span>Update file</span><input type="file" id="fw-file" accept=".exe,.bin,.d9,.d10,.efi"><div class="hint">Up to 2 GB. What it is for and its version are read from the file name when the boxes below are left empty.</div></label>
+    <div class="row"><label class="field"><span>Component (optional)</span><input id="fw-component" maxlength="200" placeholder="BIOS" autocomplete="off"></label>
+      <label class="field"><span>Version (optional)</span><input id="fw-version" maxlength="200" placeholder="2.20.1" autocomplete="off" spellcheck="false"></label></div>
+    <label class="field"><span>For models (optional)</span><input id="fw-models" maxlength="200" placeholder="R640, R740" autocomplete="off"><div class="hint">Shown beside the file so the right one is picked. The controller itself checks that a file fits before it updates.</div></label>
+    <label class="field"><span>Notes (optional)</span><input id="fw-notes" maxlength="200" autocomplete="off"></label>
+    <p class="hint" id="fw-note"></p><span class="error" id="hw-error" role="alert"></span>
+    <div class="toolbar"><button class="primary" data-act="fw-upload">Add to the catalogue</button><button data-act="close">Cancel</button></div>`);
+}
+
+// What the history drawer of a KVM node shows: from the portal's own store, or read back from the S3 bucket for chosen days.
+function drawHwNodeHistory(name, span, h) {
+  const m = h.metrics, gbs = (m['memory.used_mb'] || []).map((p) => [p[0], p[1] / 1024, p[2] / 1024, p[3] / 1024]);
+  const reach = m.reachable || [];
+  const days = h.archive && !h.choose ? `${h.days_found.length} day${h.days_found.length === 1 ? '' : 's'} read from the bucket${h.days_missing.length ? `, ${h.days_missing.length} not there` : ''}. ` : '';
+  openDrawer(`History of ${name}`, `<div class="toolbar" style="margin-top:0">${HW_SPANS.map(([key, label]) => `<button class="small ${key === span ? 'primary' : ''}" data-act="hw-node-history" data-name="${esc(name)}" data-kind="${key}">${key === 'archive' ? 'Older (archive)' : label.replace('Last ', '')}</button>`).join('')}</div>
+    ${h.archive ? `<div class="toolbar"><input type="date" id="hw-nar-first" value="${esc(h.first || '')}" aria-label="First day" style="width:auto"><span style="align-self:center">to</span>
+      <input type="date" id="hw-nar-last" value="${esc(h.last || '')}" aria-label="Last day" style="width:auto"><button data-act="hw-node-history" data-name="${esc(name)}" data-kind="archive" data-id="load">Load from the archive</button></div>
+      <span class="error" id="hw-error" role="alert"></span>` : ''}
+    ${h.choose ? '<p class="muted">Choose the first and the last day (up to 31 days), then press "Load from the archive". This reads the daily history files that the portal sent to your S3 bucket. Set the bucket up under Monitoring, Archive to S3.</p>'
+    : !Object.keys(m).length ? `<p class="muted">${h.archive ? `The bucket has no history of this node for those days.${h.days_missing.length ? ` No file for: ${esc(h.days_missing.slice(0, 8).join(', '))}${h.days_missing.length > 8 ? ' ...' : ''}` : ''}` : 'Nothing has been measured for this node in the chosen time yet.'}</p>` : `
+    <p class="muted">${days}${reach.length ? `The node answered ${Math.round((reach.reduce((t, p) => t + p[1], 0) / reach.length) * 1000) / 10}% of the looks. ` : ''}Measured every ${Math.max(1, Math.round(h.interval / 60))} minutes.</p>
+    ${hwChart('node-mem', 'Memory in use', 'GB', [{ name: 'Memory in use', points: gbs }], h.since, h.until)}
+    ${hwChart('node-cpu', 'vCPUs given to instances', 'vCPUs', [{ name: 'vCPUs given to instances', points: m['vcpus.allocated'] || [] }], h.since, h.until)}
+    ${hwChart('node-vms', 'Instances', 'instances', [{ name: 'Running', points: m['instances.running'] || [] }, { name: 'All', points: m['instances.total'] || [] }], h.since, h.until)}
+    ${hwChart('node-disk', 'Storage in use', 'GB', [{ name: 'Storage in use', points: m['storage.used_gb'] || [] }], h.since, h.until)}`}`);
 }
 
 function drawHwServer() {
@@ -393,6 +503,8 @@ function drawHwMaintenance() {
         <p class="muted" style="margin-top:0">Use a Dell update file for this server model (a name such as BIOS_XXXXX_WN64_2.20.1.EXE). The controller checks that the file fits the server and runs the update as a job; some components are updated at the next restart.</p>
         <div class="line-item"><span style="width:150px">From this computer</span><input type="file" id="hw-fw-file" accept=".exe,.bin,.d9,.d10,.efi" style="flex:1"><button class="small" data-act="hw-fw-upload">Upload and update</button></div>
         <div class="line-item"><span style="width:150px">From an address</span><input id="hw-fw-url" placeholder="http://10.0.0.5/firmware/BIOS_2.20.1.EXE" aria-label="Address of the update file" autocomplete="off" spellcheck="false" style="flex:1"><button class="small" data-act="hw-fw-url">Update</button></div>
+        <div class="line-item"><span style="width:150px">From the catalogue</span>${m.catalogue.length ? `<select id="hw-fw-cat" aria-label="Update file from the catalogue" style="flex:1">${m.catalogue.map((f) => `<option value="${esc(f.id)}">${esc([f.component, f.version].filter(Boolean).join(' ') || f.filename)} (${esc(f.filename)}${f.models ? ', for ' + esc(f.models) : ''})</option>`).join('')}</select><button class="small" data-act="hw-fw-cat">Update</button>`
+          : '<span class="muted" style="flex:1">The catalogue is empty. <a href="#firmware">Add update files to the firmware catalogue</a> to pick them here.</span>'}</div>
         <p class="hint" id="hw-fw-note">Follow the update under Logs and jobs, Job queue. Do not power the server off while a firmware job runs.</p></div>` : ''}</div>
     ${m.changes ? box('Screen', `<p class="muted" style="margin-top:0">A picture of what the server's own screen shows, taken by the controller. To work on the screen with keyboard and mouse, open the controller's page and start its virtual console there.</p>
       <div class="toolbar" style="margin-top:0"><button data-act="hw-screen" data-kind="now">Show the screen now</button><button data-act="hw-screen" data-kind="crash">Show the last crash screen</button>
@@ -404,6 +516,13 @@ function drawHwMaintenance() {
       ${hw.diag ? (hw.diag.text ? `<pre class="mono" style="white-space:pre-wrap;max-height:340px;overflow:auto;margin-bottom:0">${esc(hw.diag.text)}</pre>` : `<p class="hint">${esc(hw.diag.none)}</p>`) : ''}`) : ''}
     ${manage ? box('Support report', `<p class="muted" style="margin-top:0">The controller collects its hardware inventory, settings and logs into one archive, the file Dell support asks for. Collecting takes a few minutes on a real server.</p>
       <div class="toolbar" style="margin-top:0"><button data-act="hw-support">Collect and download</button></div>`) : ''}
+    ${m.simulator && can('hardware.manage') ? box('Simulated faults', `<p class="muted" style="margin-top:0">This is a simulated server, so it can pretend that something is wrong: use it to see the health pages and to try the alert rules without real hardware. The portal notices at its next look and sends the alerts that are switched on. A real server does not show this box.</p>
+      <div class="line-item"><span style="width:150px">Component</span><select id="hw-sim-part" aria-label="Component" style="flex:1">${m.simulator.parts.map((p) => `<option>${esc(p)}</option>`).join('')}</select>
+        <select id="hw-sim-health" aria-label="Health to report" style="width:auto"><option value="Warning">Warning</option><option value="Critical">Critical</option><option value="OK">Healthy again</option></select><button class="small" data-act="hw-sim-set">Apply</button></div>
+      <div class="line-item"><span style="width:150px">Inlet temperature</span><input type="number" id="hw-sim-inlet" min="1" max="120" value="${esc(m.simulator.inlet ?? '')}" placeholder="41" aria-label="Inlet temperature in degrees Celsius" style="flex:1"><span>°C</span>
+        <button class="small" data-act="hw-sim-inlet">Apply</button><button class="small" data-act="hw-sim-inlet" data-kind="normal">Back to normal</button></div>
+      <p style="margin-bottom:0">${Object.keys(m.simulator.faults).length || m.simulator.inlet ? `Pretended now: ${Object.entries(m.simulator.faults).map(([part, level]) => `${esc(part)} ${hwHealth(level.toLowerCase())}`).join(' &nbsp; ')}${m.simulator.inlet ? ` &nbsp; Inlet ${esc(m.simulator.inlet)} °C` : ''}
+        &nbsp; <button class="small" data-act="hw-sim-clear">Clear all</button>` : '<span class="muted">Nothing is pretended now: the server reports itself healthy.</span>'}</p>`) : ''}
     ${can('hardware.manage') ? box('Controller', `<p class="muted" style="margin-top:0">Restart the controller itself (${esc(m.controller)}) when it stops answering properly. The server and its operating system keep running; the controller is away for about two minutes.</p>
       <div class="toolbar" style="margin-top:0"><button class="danger" data-act="hw-idrac-restart">Restart the controller</button></div>`) : ''}</div>`;
 }
@@ -680,18 +799,82 @@ async function hwAction(act, el) {
         await api(hwPath('/bios/pending'), { method: 'DELETE' }); toast('The waiting changes were discarded.'); hw.dirty = false; await loadHwTab(); break;
       case 'hw-node-history': {      // from the Nodes page: what the monitor measured on a KVM node
         const span = el.dataset.kind || '24h';
-        const h = await api(`/history/node/${encodeURIComponent(name)}?span=${span}`);
-        const m = h.metrics, gbs = (m['memory.used_mb'] || []).map((p) => [p[0], p[1] / 1024, p[2] / 1024, p[3] / 1024]);
-        const reach = m.reachable || [];
-        openDrawer(`History of ${name}`, `<div class="toolbar" style="margin-top:0">${HW_SPANS.map(([key, label]) => `<button class="small ${key === span ? 'primary' : ''}" data-act="hw-node-history" data-name="${esc(name)}" data-kind="${key}">${label.replace('Last ', '')}</button>`).join('')}</div>
-          ${!Object.keys(m).length ? '<p class="muted">Nothing has been measured for this node in the chosen time yet.</p>' : `
-          <p class="muted">${reach.length ? `The node answered ${Math.round((reach.reduce((t, p) => t + p[1], 0) / reach.length) * 1000) / 10}% of the looks. ` : ''}Measured every ${Math.max(1, Math.round(h.interval / 60))} minutes.</p>
-          ${hwChart('node-mem', 'Memory in use', 'GB', [{ name: 'Memory in use', points: gbs }], h.since, h.until)}
-          ${hwChart('node-cpu', 'vCPUs given to instances', 'vCPUs', [{ name: 'vCPUs given to instances', points: m['vcpus.allocated'] || [] }], h.since, h.until)}
-          ${hwChart('node-vms', 'Instances', 'instances', [{ name: 'Running', points: m['instances.running'] || [] }, { name: 'All', points: m['instances.total'] || [] }], h.since, h.until)}
-          ${hwChart('node-disk', 'Storage in use', 'GB', [{ name: 'Storage in use', points: m['storage.used_gb'] || [] }], h.since, h.until)}`}`);
+        if (span !== 'archive') { drawHwNodeHistory(name, span, await api(`/history/node/${encodeURIComponent(name)}?span=${span}`)); break; }
+        const first = ($('#hw-nar-first') || {}).value || '', last = ($('#hw-nar-last') || {}).value || '';
+        if (id !== 'load') { drawHwNodeHistory(name, span, { metrics: {}, archive: true, choose: true, first, last }); break; }
+        if (!first || !last) throw new Error('Choose the first and the last day.');
+        el.disabled = true; el.textContent = 'Reading...';
+        try { drawHwNodeHistory(name, span, { ...(await api(`/archive/history/node/${encodeURIComponent(name)}?first=${first}&last=${last}`)), archive: true, first, last }); }
+        catch (err) { el.disabled = false; el.textContent = 'Load from the archive'; throw err; }
         break;
       }
+      case 'hw-pick': if (hw.picked.has(name)) hw.picked.delete(name); else hw.picked.add(name); drawHwList(); break;
+      case 'hw-pick-all': { const all = hwScope().map((s) => s.name); hw.picked = new Set(hw.picked.size === all.length ? [] : all); drawHwList(); break; }
+      case 'hw-pick-none': hw.picked = new Set(); drawHwList(); break;
+      case 'hw-bulk-go': {
+        const what = $('#hw-bulk-what').value, servers = [...hw.picked];
+        if (!what) { toast('Choose what to do first.', true); break; }
+        if (what === 'firmware') { store.hwb = { servers, files: await api('/firmware') }; drawHwBulkFirmware(); break; }
+        if (what === 'settings') { store.hwb = { servers, settings: await api(`/hardware/${encodeURIComponent(servers[0])}/settings`) }; drawHwBulkSettings(); break; }
+        const [kind, value] = what.split(':');
+        const label = kind === 'power' ? HW_POWER[value][0] : kind === 'led' ? (value === 'on' ? 'Blink the identify light' : 'Stop the identify light') : `Start once from: ${HW_BOOT[value]}`;
+        if ((kind !== 'led') && !confirm(`${label} on ${servers.length} server${servers.length === 1 ? '' : 's'}?\n\n${servers.join(', ')}${kind === 'power' && HW_POWER[value][1] ? '\n\nEverything running on these servers is interrupted.' : ''}`)) break;
+        await hwBulkRun(label, servers, kind === 'power' ? { action: 'power', power: value } : kind === 'led' ? { action: 'led', on: value === 'on' } : { action: 'boot-once', target: value }, el);
+        break;
+      }
+      case 'hw-bulk-fw-go': {
+        const b = store.hwb, file = b.files.find((x) => x.id === $('#hw-bulk-fw').value);
+        if (!confirm(`Update firmware on ${b.servers.length} server${b.servers.length === 1 ? '' : 's'} with "${file.filename}"?\n\n${b.servers.join(', ')}\n\nDo not power the servers off while the update runs.`)) break;
+        el.textContent = 'Sending the file to the controllers...';
+        await hwBulkRun(`Firmware update: ${file.filename}`, b.servers, { action: 'firmware', firmware: file.id }, el);
+        break;
+      }
+      case 'hw-bulk-set-go': {
+        const b = store.hwb, attributes = {};
+        document.querySelectorAll('[data-hw-bulk-tick]:checked').forEach((tick) => {
+          const box = document.querySelector(`[data-hw-bulk-set="${CSS.escape(tick.dataset.hwBulkTick)}"]`);
+          attributes[tick.dataset.hwBulkTick] = ['port', 'number'].includes(box.dataset.kind) ? Number(box.value) : box.value;
+        });
+        const count = Object.keys(attributes).length;
+        if (!count) throw new Error('Tick at least one setting to change.');
+        if (!confirm(`Change ${count} setting${count === 1 ? '' : 's'} on the controllers of ${b.servers.length} server${b.servers.length === 1 ? '' : 's'}?\n\n${b.servers.join(', ')}`)) break;
+        await hwBulkRun('Controller settings', b.servers, { action: 'settings', attributes }, el);
+        break;
+      }
+      case 'fw-add': drawFwAdd(); break;
+      case 'fw-upload': {
+        const file = ($('#fw-file').files || [])[0];
+        if (!file) throw new Error('Choose an update file first.');
+        const query = new URLSearchParams({ filename: file.name, component: $('#fw-component').value, version: $('#fw-version').value, models: $('#fw-models').value, notes: $('#fw-notes').value });
+        el.disabled = true; $('#fw-note').textContent = `Sending ${file.name} (${fwSize(file.size)}) to the portal...`;
+        try { await hwRaw('/firmware/upload?' + query, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file }); }
+        catch (err) { el.disabled = false; if ($('#fw-note')) $('#fw-note').textContent = ''; throw err; }
+        toast(`${file.name} is in the catalogue.`); closeDrawer(); await loadFirmware(); if (state.view === 'firmware') renderFirmware(); break;
+      }
+      case 'fw-delete':
+        if (!confirm(`Delete "${name}" from the firmware catalogue? The file is removed from the portal. Servers already updated with it are not changed.`)) break;
+        await api('/firmware/' + encodeURIComponent(id), { method: 'DELETE' }); toast('File deleted from the catalogue.'); await loadFirmware(); renderFirmware(); break;
+      case 'hw-fw-cat': {
+        const file = hw.data.maintenance.catalogue.find((x) => x.id === $('#hw-fw-cat').value);
+        if (!file) break;
+        if (!confirm(`Update the firmware of ${hw.sel} with "${file.filename}" from the catalogue?\n\nThe controller checks that the file fits this server. Do not power the server off while the update runs.`)) break;
+        el.disabled = true;
+        try { const done = await api(hwPath('/firmware/catalogue'), { method: 'POST', body: { id: file.id } }); toast(`The controller took the file and started job ${done.job}.`); hw.dirty = false; await loadHwTab(); } finally { el.disabled = false; }
+        break;
+      }
+      case 'hw-sim-set':
+        await api(hwPath('/simulator'), { method: 'POST', body: { part: $('#hw-sim-part').value, health: $('#hw-sim-health').value } });
+        toast(`${$('#hw-sim-part').value}: now reported as ${$('#hw-sim-health').value === 'OK' ? 'healthy' : $('#hw-sim-health').value.toLowerCase()}. Alerts follow at the portal's next look.`); hw.dirty = false; await loadHardware(true); break;
+      case 'hw-sim-inlet': {
+        const degrees = el.dataset.kind === 'normal' ? null : Number($('#hw-sim-inlet').value);
+        if (degrees !== null && !(degrees >= 1 && degrees <= 120)) throw new Error('Inlet temperature: 1 to 120 degrees.');
+        await api(hwPath('/simulator'), { method: 'POST', body: { set_inlet: true, inlet: degrees } });
+        toast(degrees === null ? 'The inlet temperature is back to normal.' : `The inlet temperature is now reported as ${degrees} °C.`); hw.dirty = false; await loadHardware(true); break;
+      }
+      case 'hw-sim-clear':
+        for (const part of Object.keys(hw.data.maintenance.simulator.faults)) await api(hwPath('/simulator'), { method: 'POST', body: { part, health: 'OK' } });
+        await api(hwPath('/simulator'), { method: 'POST', body: { set_inlet: true, inlet: null } });
+        toast('All pretended faults are cleared.'); hw.dirty = false; await loadHardware(true); break;
       case 'hw-ar-load':
         hw.arFirst = $('#hw-ar-first').value; hw.arLast = $('#hw-ar-last').value;
         if (!hw.arFirst || !hw.arLast) { toast('Choose the first and the last day.', true); break; }

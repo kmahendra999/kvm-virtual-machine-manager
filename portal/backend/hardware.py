@@ -1022,7 +1022,8 @@ def maintenance(name: str, request: Request):
     earlier = {f.get("Name"): {"id": f.get("Id") or "", "version": f.get("Version") or ""} for f in entries if str(f.get("Id") or "").startswith("Previous")}
     installed = [{"id": f.get("Id") or "", "name": f.get("Name") or "", "version": f.get("Version") or "", "previous": earlier.get(f.get("Name"))}
                  for f in entries if str(f.get("Id") or "").startswith(("Installed", "Current")) or not re.match(r"^(Previous|Available)", str(f.get("Id") or ""))]
-    return {"changes": settings_changes(server), "controller": server.get("controller") or "", "host": server["host"], "firmware": sorted(installed, key=lambda f: f["name"])}
+    return {"changes": settings_changes(server), "controller": server.get("controller") or "", "host": server["host"], "firmware": sorted(installed, key=lambda f: f["name"]),
+            "simulator": simulator_state(client(server)), "catalogue": list_firmware()}
 
 
 class FirmwareAddress(BaseModel):
@@ -1359,6 +1360,203 @@ def remove_account(name: str, number: str, request: Request):
     done(rf, *rf.request("PATCH", f"{base}/{number}", {"Enabled": False, "RoleId": "None"}))
     done(rf, *rf.request("PATCH", f"{base}/{number}", {"UserName": ""}))
     return {"ok": True}
+
+
+# -------------------------------------------------- firmware catalogue ---
+# Update files kept in the portal, to pick from instead of uploading the same file for every server.
+FIRMWARE_DIR = core.DATA_DIR / "firmware"
+FIRMWARE_INDEX = core.DATA_DIR / "firmware.json"
+FIRMWARE_ID_RE = re.compile(r"^[a-f0-9]{8}$")
+
+
+def firmware_guess(filename: str) -> tuple:
+    """What a Dell update file is for and its version, read from its name as Dell names them."""
+    lowered = filename.lower()
+    component = next((label for word, label in [("bios", "BIOS"), ("idrac", "iDRAC with Lifecycle Controller"), ("perc", "RAID controller"), ("raid", "RAID controller"),
+                                                ("network", "Network adapter"), ("nic", "Network adapter"), ("cpld", "System CPLD"), ("backplane", "Backplane"),
+                                                ("power", "Power supply"), ("psu", "Power supply"), ("driver", "Driver pack"), ("diag", "Diagnostics")] if word in lowered), "")
+    version = re.search(r"(\d+\.\d+\.\d+(?:\.\d+)?)", filename)
+    return component, version.group(1) if version else ""
+
+
+def catalogue() -> dict:
+    return core.load_json(FIRMWARE_INDEX, {})
+
+
+@router.get("/api/firmware")
+def list_firmware():
+    return sorted(catalogue().values(), key=lambda f: (f.get("component") or "", f["filename"].lower()))
+
+
+@router.post("/api/firmware/upload")
+async def add_firmware(request: Request, filename: str, component: str = "", version: str = "", models: str = "", notes: str = ""):
+    filename = os.path.basename(filename.replace("\\", "/")).strip()
+    if not FIRMWARE_NAME_RE.match(filename):
+        raise HTTPException(400, "Choose a Dell update file: its name ends in .EXE, .BIN, .d9, .d10 or .efi.")
+    if any(len(text) > 200 or any(ord(ch) < 32 for ch in text) for text in (component, version, models, notes)):
+        raise HTTPException(400, "The descriptions are too long or have characters that cannot be used.")
+    if any(f["filename"].lower() == filename.lower() for f in catalogue().values()):
+        raise HTTPException(409, "A file with that name is already in the catalogue.")
+    FIRMWARE_DIR.mkdir(exist_ok=True)
+    fid = secrets.token_hex(4)
+    part = FIRMWARE_DIR / f"{fid}.part"
+    size = 0
+    try:
+        with part.open("wb") as handle:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > MAX_FIRMWARE_BYTES:
+                    raise HTTPException(400, "That file is larger than 2 GB, which is more than an update file can be.")
+                handle.write(chunk)
+        if not size:
+            raise HTTPException(400, "The file is empty.")
+        part.replace(FIRMWARE_DIR / fid)
+    finally:
+        part.unlink(missing_ok=True)
+    guessed = firmware_guess(filename)
+    entry = {"id": fid, "filename": filename, "size": size, "component": component.strip() or guessed[0], "version": version.strip() or guessed[1],
+             "models": models.strip(), "notes": notes.strip(), **core.stamp(request.state.user["user"])}
+    with core._data_lock:
+        files = catalogue()
+        files[fid] = entry
+        core.save_json(FIRMWARE_INDEX, files)
+    return entry
+
+
+@router.delete("/api/firmware/{fid}")
+def delete_firmware(fid: str):
+    if not FIRMWARE_ID_RE.match(fid):
+        raise HTTPException(400, "That is not a file of the catalogue.")
+    with core._data_lock:
+        files = catalogue()
+        if files.pop(fid, None) is None:
+            raise HTTPException(404, "That file is no longer in the catalogue.")
+        core.save_json(FIRMWARE_INDEX, files)
+    (FIRMWARE_DIR / fid).unlink(missing_ok=True)
+    return {"ok": True}
+
+
+class CatalogueChoice(BaseModel):
+    id: str
+
+
+def catalogue_file(fid: str) -> tuple:
+    entry = catalogue().get(fid) if FIRMWARE_ID_RE.match(fid or "") else None
+    path = FIRMWARE_DIR / fid if entry else None
+    if entry is None or not path.is_file():
+        raise HTTPException(404, "That file is no longer in the catalogue.")
+    return entry, path
+
+
+@router.post("/api/hardware/{name}/firmware/catalogue")
+def firmware_from_catalogue(name: str, body: CatalogueChoice, request: Request):
+    server = server_for(request, name)
+    need_settings(server, "Updating firmware")
+    entry, path = catalogue_file(body.id)
+    return push_firmware(client(server), str(path), entry["filename"], entry["size"])
+
+
+# ------------------------------------------------------ simulated faults ---
+def simulator_state(rf: Redfish) -> Optional[dict]:
+    """What a simulated server pretends, or None for a real controller (which has no such address)."""
+    try:
+        status, _headers, raw = exchange(rf, "GET", "/sim/fault", timeout=6)
+    except HTTPException:
+        return None
+    parsed = as_json(raw)
+    return parsed if status == 200 and isinstance(parsed, dict) and parsed.get("simulator") is True else None
+
+
+class PretendFault(BaseModel):
+    part: Optional[str] = None
+    health: Optional[str] = None               # OK, Warning or Critical
+    inlet: Optional[float] = None              # a fixed inlet temperature; 0 = back to normal
+    set_inlet: bool = False
+
+
+@router.post("/api/hardware/{name}/simulator")
+def set_fault(name: str, body: PretendFault, request: Request):
+    """Makes a simulated server report a fault, to try the health pages and the alerts. A real controller refuses."""
+    rf = client(server_for(request, name))
+    if simulator_state(rf) is None:
+        raise HTTPException(409, "This is a real server, not a simulated one: faults cannot be pretended on it.")
+    send = {}
+    if body.part is not None:
+        if body.health not in ("OK", "Warning", "Critical"):
+            raise HTTPException(400, "Choose OK, Warning or Critical.")
+        send.update(part=body.part, health=body.health)
+    if body.set_inlet:
+        if body.inlet is not None and not 0 <= body.inlet <= 120:
+            raise HTTPException(400, "Inlet temperature: 1 to 120 degrees, or empty for the normal value.")
+        send["inlet"] = body.inlet or None
+    status, _headers, raw = exchange(rf, "POST", "/sim/fault", json.dumps(send).encode(), {"Content-Type": "application/json"})
+    if status >= 400:
+        raise HTTPException(409, rf.reason(as_json(raw)))
+    _summaries.pop(name, None)
+    return as_json(raw)
+
+
+# -------------------------------------------------- many servers at once ---
+BULK_ACTIONS = {"power": "hardware.operate", "led": "hardware.operate", "boot-once": "hardware.manage", "firmware": "hardware.manage", "settings": "hardware.manage"}
+core.ROUTE_PERMS[:0] = [("POST", r"/api/hardware/bulk", "hardware.operate"), ("GET", r"/api/firmware", "hardware.view"), ("*", r"/api/firmware(/.*)?", "hardware.manage")]
+core.ACTIVITY_RULES[:0] = [
+    ("POST", r"/api/hardware/bulk", lambda g, b: ("Action on several servers: " + str(b.get("action")) + (" " + str(b.get("power")) if b.get("action") == "power" else ""),
+                                                   ", ".join((b.get("servers") or [])[:20]))),
+    ("POST", r"/api/firmware/upload", lambda g, b: ("Added a file to the firmware catalogue", str(b.get("filename"))[:150])),
+    ("DELETE", r"/api/firmware/(?P<f>[^/]+)", lambda g, b: ("Deleted a file from the firmware catalogue", g["f"])),
+    ("POST", r"/api/hardware/(?P<x>[^/]+)/firmware/catalogue", lambda g, b: ("Started firmware update on server", f"{g['x']}: catalogue file {b.get('id')}")),
+    ("POST", r"/api/hardware/(?P<x>[^/]+)/simulator", lambda g, b: ("Set a pretended fault on a simulated server", f"{g['x']}: {b.get('part') or 'inlet'} {b.get('health') or b.get('inlet') or ''}")),
+]
+
+
+class Bulk(BaseModel):
+    servers: list
+    action: str
+    power: Optional[str] = None                # for 'power': on, shutdown, off, restart, reset, cycle
+    on: Optional[bool] = None                  # for 'led'
+    target: Optional[str] = None               # for 'boot-once'
+    firmware: Optional[str] = None             # for 'firmware': the id of a file in the catalogue
+    attributes: Optional[dict] = None          # for 'settings': controller settings to change on every server
+
+
+@router.post("/api/hardware/bulk")
+def bulk(body: Bulk, request: Request):
+    """Does one thing on several servers and says for each one how it went. One server failing does not stop the others."""
+    if body.action not in BULK_ACTIONS:
+        raise HTTPException(400, "Unknown action.")
+    core.require(request, BULK_ACTIONS[body.action])
+    names = list(dict.fromkeys(str(n) for n in body.servers))
+    if not 1 <= len(names) <= 200:
+        raise HTTPException(400, "Choose 1 to 200 servers.")
+    if body.action == "power":
+        if body.power not in POWER_ACTIONS or body.power == "nmi":
+            raise HTTPException(400, "Choose a power action.")
+        call = lambda name: power(name, PowerAction(action=body.power), request)
+    elif body.action == "led":
+        call = lambda name: identify(name, Light(on=bool(body.on)), request)
+    elif body.action == "boot-once":
+        if body.target not in BOOT_TARGETS:
+            raise HTTPException(400, "Choose what the servers should start from.")
+        call = lambda name: boot_once(name, BootOnce(target=body.target), request)
+    elif body.action == "firmware":
+        catalogue_file(body.firmware or "")
+        call = lambda name: firmware_from_catalogue(name, CatalogueChoice(id=body.firmware), request)
+    else:
+        if not body.attributes or any(key.startswith(("IPv4.", "NIC.")) for key in body.attributes):
+            raise HTTPException(400, "Give the settings to change. Network settings differ per server and are not changed for several at once.")
+        call = lambda name: change_controller_settings(name, SettingsChange(attributes=dict(body.attributes)), request)
+
+    def one(name: str) -> dict:
+        try:
+            answer = call(name)
+            return {"server": name, "ok": True, "detail": ("job " + answer["job"]) if isinstance(answer, dict) and answer.get("job") else "done"}
+        except HTTPException as exc:
+            return {"server": name, "ok": False, "detail": str(exc.detail)}
+        except Exception as exc:               # one server must never stop the others
+            return {"server": name, "ok": False, "detail": str(exc)[:200]}
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        results = list(workers.map(one, names))
+    return {"results": results, "ok": sum(1 for r in results if r["ok"]), "failed": sum(1 for r in results if not r["ok"])}
 
 
 # ----------------------------------------------------------- logs, jobs ---

@@ -37,6 +37,8 @@ RULES = [
     ("server.poweroff", "Servers", "A server is powered off", "state", None, "The server was on and is now off."),
     ("server.health", "Servers", "A server's overall health gets worse", "health", None, "The health the controller reports for the whole server."),
     *[(f"server.part.{part}", "Server components", f"{part}: health gets worse", "health", None, "") for part in PARTS],
+    ("portal.address", "Portal", "The public address of the portal changes", "state", None,
+     "With a temporary Cloudflare link the address is new after every restart: this sends the new one, so you always have the address that works."),
     ("server.inlet", "Thresholds", "Inlet temperature is above", "above", "°C", "The air going into the server: a sign of a cooling problem in the room or rack."),
     ("server.watts", "Thresholds", "Power draw is above", "above", "W", "What the server draws from its power supplies."),
 ]
@@ -172,8 +174,22 @@ def problems_now(found: dict, config: dict) -> dict:
     return out
 
 
+TUNNEL = os.environ.get("PORTAL_TUNNEL", "tunnel:2000")      # where the Cloudflare tunnel beside the portal says what its address is
+
+
+def public_address() -> str:
+    """The address the portal has on the internet through the Cloudflare tunnel, or '' when there is no tunnel."""
+    try:
+        with urllib.request.urlopen(f"http://{TUNNEL}/quicktunnel", timeout=4) as response:
+            host = str(json.loads(response.read()).get("hostname") or "")
+    except (urllib.error.URLError, OSError, ValueError):
+        return ""
+    return "https://" + host if re.match(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$", host) else ""
+
+
 def evaluate(found: dict):
     """Called after every look: sends what is newly wrong and what is fine again."""
+    address = public_address()
     with _lock:
         config = load_config()
         state = core.load_json(STATE_FILE, {})
@@ -181,6 +197,12 @@ def evaluate(found: dict):
         now = time.strftime("%Y-%m-%d %H:%M:%S")
         wrong = problems_now(found, config)
         events = []
+        known = state.get("public_address") or ""
+        if address and address != known:       # a new address after a restart: tell where the portal is now
+            if rule_setting(config, "portal.address")["enabled"]:
+                events.append({"state": "alert", "rule": "portal.address", "subject": "Public address of the portal", "severity": "warning", "time": now,
+                               "message": f"The portal is now reachable at {address}" + (f" (it was {known})." if known else ".")})
+            known = address
         for key, (rule, subject, severity, message) in wrong.items():
             if key in active:
                 if LEVELS.get(severity, 0) > LEVELS.get(active[key]["severity"], 0):      # it got worse: say so once
@@ -200,7 +222,7 @@ def evaluate(found: dict):
             if config["recovery"]:
                 events.append({"state": "resolved", "rule": gone["rule"], "subject": gone["subject"], "severity": gone["severity"], "time": now,
                                "message": f"Fine again (was: {gone['message']}) It lasted since {gone['since']}."})
-        core.save_json(STATE_FILE, {"active": active, "pending": pending})
+        core.save_json(STATE_FILE, {"active": active, "pending": pending, "public_address": known})
     for event in events:
         result = deliver(config, rule_setting(config, event["rule"])["channels"], event)
         remember(dict(event, **result))
@@ -226,7 +248,7 @@ def overview():
             "rules": [dict(rule_setting(config, rule), id=rule, group=group, label=label, kind=kind, unit=unit, hint=hint) for rule, group, label, kind, unit, hint in RULES],
             "recovery": config["recovery"], "confirm_looks": config["confirm_looks"],
             "active": sorted(({"key": key, **value} for key, value in (state.get("active") or {}).items()), key=lambda a: a["since"], reverse=True),
-            "log": core.load_json(LOG_FILE, [])[:100], "monitor": monitor.read_settings()}
+            "log": core.load_json(LOG_FILE, [])[:100], "monitor": monitor.read_settings(), "public_address": public_address()}
 
 
 class Smtp(BaseModel):

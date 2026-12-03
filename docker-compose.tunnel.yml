@@ -8,14 +8,17 @@
 #
 # Things to know:
 #   - The address CHANGES every time the tunnel restarts, also after the machine restarts. It comes back by itself,
-#     but under a new address: run the "show the address" line again. A fixed address needs your own domain in Cloudflare.
+#     but under a new address. The portal shows the current one under Monitoring, Alerts and notifications, and sends
+#     the new one to your channel when the rule "The public address of the portal changes" is on.
+#     A fixed address needs your own domain in Cloudflare.
 #   - Anyone who has the address reaches the portal's sign-in page. Only the portal's user names and passwords protect it,
 #     so use strong passwords and stop the tunnel when it is not needed.
 services:
   tunnel:
     image: cloudflare/cloudflared:latest
     container_name: kvm-tunnel
-    command: tunnel --no-autoupdate --url http://portal:8080
+    # --metrics lets the portal ask the tunnel for its current address, to show it and to send it when it changes
+    command: tunnel --no-autoupdate --metrics 0.0.0.0:2000 --url http://portal:8080
     restart: unless-stopped
     depends_on:
       - portal
