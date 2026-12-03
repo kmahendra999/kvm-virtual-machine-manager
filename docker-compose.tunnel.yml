@@ -8,8 +8,8 @@
 #
 # Things to know:
 #   - The address CHANGES every time the tunnel restarts, also after the machine restarts. It comes back by itself,
-#     but under a new address. The portal shows the current one under Hardware monitoring, Alerts and notifications, and sends
-#     the new one to your channel when the rule "The public address of the portal changes" is on.
+#     but under a new address: run the "show the address" line again. The portal also sends the new one to your
+#     channel when the alert rule "The public address of the portal changes" is on.
 #     A fixed address needs your own domain in Cloudflare.
 #   - Anyone who has the address reaches the portal's sign-in page. Only the portal's user names and passwords protect it,
 #     so use strong passwords and stop the tunnel when it is not needed.

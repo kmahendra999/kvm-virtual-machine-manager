@@ -24,8 +24,6 @@ function renderAlerts() {
     : '<span class="muted">Add a channel first</span>');
   $('#view').innerHTML = `<div id="al-root">
     <p class="muted" style="margin-top:0">The portal looks at every node and server every ${minutes} minute${minutes === 1 ? '' : 's'}. When something a rule watches goes wrong, one message goes to the channels chosen for that rule, and another when it is fine again.</p>
-    ${d.public_address ? `<div class="panel box" style="margin-bottom:20px"><div class="box-body"><strong>Public address of the portal now:</strong> <a href="${esc(d.public_address)}" target="_blank" rel="noopener noreferrer" class="mono">${esc(d.public_address)}</a>
-      <div class="hint">A temporary Cloudflare link: it comes back by itself after a restart, under a new address. Switch on the rule "The public address of the portal changes" below to get the new address sent to your channel each time. An address that never changes needs your own domain in Cloudflare.</div></div></div>` : ''}
 
     <div class="panel box" style="margin-bottom:20px"><div class="box-head"><h2>Wrong right now</h2></div>
       <div class="table-wrap"><table><thead><tr><th>Since</th><th>Severity</th><th>What</th><th>Details</th></tr></thead><tbody>

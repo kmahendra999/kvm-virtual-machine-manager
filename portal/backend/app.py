@@ -218,6 +218,7 @@ ACTIVITY_RULES = [      # method, path pattern, what it is called; {names} come 
     ("DELETE", r"/api/roles/(?P<x>[^/]+)", lambda g, b: ("Deleted or reset role", g["x"])),
     ("POST", r"/api/admin/logo", lambda g, b: ("Changed the portal logo", "")),
     ("DELETE", r"/api/admin/logo", lambda g, b: ("Restored the original portal logo", "")),
+    ("PUT", r"/api/admin/title", lambda g, b: ("Changed the portal title", str(b.get("title") or "(back to the original)")[:80])),
     ("POST", r"/api/admin/security/scan", lambda g, b: ("Ran the security check", "")),
     ("POST", r"/api/admin/ssh-key/rotate", lambda g, b: ("Rotated the portal SSH key", "")),
     ("POST", r"/api/auth/login", lambda g, b: ("Signed in", "")),
@@ -680,7 +681,7 @@ class PasswordChange(BaseModel):
 @app.get("/api/auth/status")
 def auth_status(request: Request):
     user = profile(session_user(request.cookies.get(COOKIE)))
-    return dict(user or {"user": None}, setup_required=not load_users(), logo_custom=custom_logo() is not None)
+    return dict(user or {"user": None}, setup_required=not load_users(), logo_custom=custom_logo() is not None, title=portal_title())
 
 
 @app.post("/api/auth/setup")
@@ -4659,6 +4660,17 @@ LOGO_TYPES = {"png": (b"\x89PNG\r\n\x1a\n", "image/png"), "jpg": (b"\xff\xd8\xff
 MAX_LOGO_BYTES = 2 * 1024 * 1024
 
 
+DEFAULT_TITLE = "KVM Virtual Machine Manager"
+BRANDING_FILE = DATA_DIR / "branding.json"
+MAX_TITLE = 60
+
+
+def portal_title() -> str:
+    """The name shown in the header, on the browser tab, on the sign-in page and under alert messages."""
+    title = load_json(BRANDING_FILE, {}).get("title")
+    return title if isinstance(title, str) and title.strip() else DEFAULT_TITLE
+
+
 def custom_logo() -> Optional[Path]:
     return next((DATA_DIR / f"logo.{ext}" for ext in LOGO_TYPES if (DATA_DIR / f"logo.{ext}").exists()), None)
 
@@ -4676,7 +4688,27 @@ def serve_logo():
 def logo_info():
     path = custom_logo()
     return {"custom": path is not None, "changed": time.strftime("%Y-%m-%d %H:%M", time.localtime(path.stat().st_mtime)) if path else None,
-            "size_kb": round(path.stat().st_size / 1024) if path else None}
+            "size_kb": round(path.stat().st_size / 1024) if path else None,
+            "title": portal_title(), "title_default": DEFAULT_TITLE, "title_custom": portal_title() != DEFAULT_TITLE, "title_max": MAX_TITLE}
+
+
+class PortalTitle(BaseModel):
+    title: str = ""                            # empty = back to the title that came with the portal
+
+
+@app.put("/api/admin/title")
+def change_title(body: PortalTitle):
+    title = " ".join(body.title.split())
+    if len(title) > MAX_TITLE or any(ord(ch) < 32 or ch in "<>" for ch in title):
+        raise HTTPException(400, f"The title can have up to {MAX_TITLE} characters, without < or >.")
+    with _data_lock:
+        saved = load_json(BRANDING_FILE, {})
+        if title and title != DEFAULT_TITLE:
+            saved["title"] = title
+        else:
+            saved.pop("title", None)
+        save_json(BRANDING_FILE, saved)
+    return {"ok": True, "title": portal_title()}
 
 
 @app.post("/api/admin/logo")

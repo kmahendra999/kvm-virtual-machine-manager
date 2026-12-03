@@ -195,7 +195,8 @@ function showAuth(mode) {
   const setup = mode === 'setup';
   $('#auth').dataset.mode = mode;
   $('#auth').innerHTML = `<div class="auth-card panel">
-    <img class="auth-logo" src="logo.png" alt="KVM Virtual Machine Manager">
+    <img class="auth-logo" src="logo.png" alt="${esc(state.title || 'KVM Virtual Machine Manager')}">
+    ${state.title && state.title !== 'KVM Virtual Machine Manager' ? `<h1 class="auth-title">${esc(state.title)}</h1>` : ''}
     <form id="auth-form">
       ${setup ? '<p class="muted">Create the administrator account.</p>' : ''}
       <label class="field"><span>User name</span><input id="a-user" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
@@ -224,6 +225,7 @@ function afterSignIn() {
 async function boot() {
   try {
     const status = await api('/auth/status');
+    applyTitle(status.title);
     document.body.classList.toggle('own-logo', !!status.logo_custom);      // the built-in logo sits on a white tile; an uploaded one is shown as it is
     state.user = status.user;
     state.me = status.user ? status : null;
@@ -993,6 +995,15 @@ async function loadBranding() {
   try { state.branding = await api('/admin/logo'); } catch (err) { state.branding = { error: err.message }; }
   if (state.view === 'branding') render();
 }
+// The portal's name: on the browser tab, in the header and on the sign-in page.
+function applyTitle(title) {
+  state.title = title || 'KVM Virtual Machine Manager';
+  document.title = state.title;
+  const brand = document.querySelector('.brand span');
+  if (brand) brand.textContent = state.title;
+  document.querySelectorAll('.auth-title').forEach((h) => { h.textContent = state.title; });
+  document.querySelectorAll('img.auth-logo').forEach((img) => { img.alt = state.title; });
+}
 // Every place the logo is shown fetches it again (the address stays logo.png).
 function reloadLogos() {
   const fresh = 'logo.png?v=' + Date.now();
@@ -1002,13 +1013,22 @@ function reloadLogos() {
   if (icon) icon.href = fresh;
 }
 function renderBranding() {
-  $('#view-title').textContent = 'Logo';
+  $('#view-title').textContent = 'Logo and title';
   $('#view-actions').innerHTML = '';
   const info = state.branding;
   if (!info) { $('#view').innerHTML = '<div class="panel empty">Loading...</div>'; return; }
   if (info.error) { $('#view').innerHTML = `<div class="panel empty"><span class="error">${esc(info.error)}</span></div>`; return; }
   if ($('#logo-file') && $('#logo-file').files.length) return;        // a file is chosen: do not redraw it away
-  $('#view').innerHTML = `<p class="muted" style="margin-top:0">The logo appears on the sign-in page, in the header of every page and on the browser tab.</p>
+  if (document.activeElement && document.activeElement.id === 'portal-title') return;      // the title is being typed
+  $('#view').innerHTML = `<p class="muted" style="margin-top:0">The logo and the title appear on the sign-in page, in the header of every page and on the browser tab.</p>
+    <div class="panel box" style="max-width:720px;margin-bottom:20px"><div class="box-head"><h2>Title</h2><span class="muted">${info.title_custom ? 'Your own' : 'The one that came with the portal'}</span></div>
+      <div class="box-body">
+        <label class="field"><span>Title of the portal</span><input id="portal-title" value="${esc(info.title)}" maxlength="${esc(info.title_max)}" placeholder="${esc(info.title_default)}" autocomplete="off">
+          <div class="hint">Up to ${esc(info.title_max)} characters, for example your company or service name. It is also written under the alert messages the portal sends.</div></label>
+        <span class="error" id="title-error" role="alert"></span>
+        <div class="toolbar"><button class="primary" data-act="title-save">Save the title</button>
+          ${info.title_custom ? '<button data-act="title-reset">Restore the original title</button>' : ''}</div>
+      </div></div>
     <div class="panel box" style="max-width:720px"><div class="box-head"><h2>Current logo</h2><span class="muted">${info.custom ? `Your own, changed ${esc(info.changed)}, ${info.size_kb} KB` : 'The one that came with the portal'}</span></div>
       <div class="box-body">
         <div class="logo-stage"><div class="logo-on-dark"><img id="logo-preview" src="logo.png?v=${Date.now()}" alt="Current logo"></div>
@@ -2389,6 +2409,16 @@ document.addEventListener('click', async (event) => {
       toast('Logo changed.');
       await loadBranding();
       reloadLogos();
+      break;
+    }
+    case 'title-save':
+    case 'title-reset': {
+      const title = act === 'title-reset' ? '' : $('#portal-title').value.trim();
+      if (act === 'title-save' && !title) { $('#title-error').textContent = 'Give a title, or restore the original one.'; break; }
+      try {
+        const done = await api('/admin/title', { method: 'PUT', body: { title } });
+        document.activeElement.blur(); applyTitle(done.title); toast(act === 'title-reset' ? 'Original title restored.' : 'Title changed.'); await loadBranding();
+      } catch (err) { $('#title-error').textContent = err.message; }
       break;
     }
     case 'logo-reset':

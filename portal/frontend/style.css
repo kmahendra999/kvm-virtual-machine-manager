@@ -26,7 +26,8 @@ a:hover { text-decoration-thickness: 3px; }
 
 /* the dark strip: product name on the left, region, tenant and account on the right */
 .strip { flex: none; height: 48px; background: var(--side); color: #fff; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 0 16px; }
-.brand { display: flex; align-items: center; gap: 10px; color: #fff; font-weight: 700; font-size: 15px; text-decoration: none; white-space: nowrap; }
+.brand { display: flex; align-items: center; gap: 10px; color: #fff; font-weight: 700; font-size: 15px; text-decoration: none; white-space: nowrap; min-width: 0; }
+.brand span { overflow: hidden; text-overflow: ellipsis; max-width: 34vw; }
 .logo { height: 30px; width: auto; max-width: 180px; object-fit: contain; flex: none; display: block; border-radius: 4px; }
 body:not(.own-logo) .logo, body:not(.own-logo) .logo-on-dark img { background: #fff; border-radius: 4px; }
 .logo-stage { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
@@ -299,6 +300,7 @@ dl.kv dd { margin: 0; word-break: break-word; }
 .auth[hidden] { display: none; }
 .auth { overflow: auto; align-items: flex-start; }
 .auth-card { width: min(400px, 100%); margin: auto; padding: 34px 32px 26px; }
+.auth-title { margin: -8px 0 20px; font-size: 19px; text-align: center; overflow-wrap: anywhere; }
 .auth-logo { display: block; width: auto; height: auto; max-width: 100%; max-height: 168px; object-fit: contain; margin: 0 auto 22px; }
 .auth form p { margin: 0 0 16px; text-align: center; }
 .auth button.primary { width: 100%; margin-top: 6px; padding: 10px; }

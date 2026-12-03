@@ -91,7 +91,7 @@ def send(channel: dict, event: dict):
     """Sends one event to one channel. Raises RuntimeError with a short reason when it could not be delivered."""
     resolved = event["state"] == "resolved"
     headline = f"{'RESOLVED' if resolved else event['severity'].upper()}: {event['subject']}"
-    text = f"{event['message']}\n{event['time']} - KVM Virtual Machine Manager"
+    text = f"{event['message']}\n{event['time']} - {core.portal_title()}"
     kind = channel["kind"]
     if kind == "slack":
         post_json(channel["url"], {"text": f"*{headline}*\n{text}"})
@@ -100,7 +100,7 @@ def send(channel: dict, event: dict):
         post_json(channel["url"], {"type": "message", "attachments": [{"contentType": "application/vnd.microsoft.card.adaptive", "content": {
             "$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "type": "AdaptiveCard", "version": "1.4",
             "body": [{"type": "TextBlock", "text": headline, "weight": "Bolder", "size": "Medium", "color": colour, "wrap": True},
-                     {"type": "TextBlock", "text": event["message"], "wrap": True}, {"type": "TextBlock", "text": f"{event['time']} - KVM Virtual Machine Manager", "isSubtle": True, "wrap": True}]}}]})
+                     {"type": "TextBlock", "text": event["message"], "wrap": True}, {"type": "TextBlock", "text": f"{event['time']} - {core.portal_title()}", "isSubtle": True, "wrap": True}]}}]})
     elif kind == "webhook":
         post_json(channel["url"], {key: event[key] for key in ("state", "severity", "rule", "subject", "message", "time")} | {"source": "kvm-portal"})
     elif kind == "email":
