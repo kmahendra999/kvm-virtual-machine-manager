@@ -76,13 +76,29 @@ function osKey(text, fallback) {
     ['fedora', /fedora/], ['redhat', /red ?hat|rhel/], ['suse', /suse|sles/]].find(([, pattern]) => pattern.test(t));
   return found ? found[0] : fallback;
 }
+// Systems without a drawn mark get a round badge in their usual colour with their initials: [name, colour, letters].
+const OS_BADGES = {
+  oracle: ['Oracle Linux', '#c74634', 'OL'], amazon: ['Amazon Linux', '#b45f06', 'AL'], arch: ['Arch Linux', '#1279b0', 'A'], alpine: ['Alpine Linux', '#0d597f', 'Al'],
+  gentoo: ['Gentoo', '#54487a', 'G'], kali: ['Kali Linux', '#23537f', 'K'], mint: ['Linux Mint', '#4f8a2b', 'LM'], manjaro: ['Manjaro', '#1f7a5c', 'M'],
+  slackware: ['Slackware', '#3f5aa6', 'S'], nixos: ['NixOS', '#41669f', 'Nx'], void: ['Void Linux', '#3d6b55', 'V'], deepin: ['Deepin', '#0a67c2', 'D'],
+  openeuler: ['openEuler', '#002fa7', 'oE'], photon: ['VMware Photon OS', '#1d6f8f', 'Ph'], flatcar: ['Flatcar Container Linux', '#09677f', 'F'], talos: ['Talos Linux', '#c2410c', 'T'],
+  proxmox: ['Proxmox VE', '#b85c00', 'PX'], truenas: ['TrueNAS', '#0b6fa8', 'TN'], pfsense: ['pfSense', '#212d5a', 'pf'], opnsense: ['OPNsense', '#b5450f', 'OP'],
+  vyos: ['VyOS', '#a8480c', 'Vy'], routeros: ['MikroTik RouterOS', '#3b3f45', 'RO'], openwrt: ['OpenWrt', '#00506e', 'OW'],
+  freebsd: ['FreeBSD', '#ab2b28', 'FB'], openbsd: ['OpenBSD', '#8a6d00', 'OB'], netbsd: ['NetBSD', '#c2500b', 'NB'],
+};
 function osLogo(key, size = 20) {
+  if (OS_BADGES[key]) {
+    const [name, colour, letters] = OS_BADGES[key];
+    return `<svg class="os-logo" viewBox="0 0 24 24" width="${size}" height="${size}" role="img" aria-label="${name}"><title>${name}</title><circle cx="12" cy="12" r="11" fill="${colour}"/>
+      <text x="12" y="${letters.length > 1 ? 15.6 : 16.4}" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="${letters.length > 1 ? 9.5 : 12.5}" fill="#fff">${letters}</text></svg>`;
+  }
   const [label, shape] = OS_MARKS[key] || OS_MARKS.linux;
   return `<svg class="os-logo" viewBox="0 0 24 24" width="${size}" height="${size}" role="img" aria-label="${label}"><title>${label}</title>${shape}</svg>`;
 }
 // An image: its own name first (a custom image called "centos9-web" gets the CentOS mark), then the system it is based on.
-const imageLogo = (i, size) => osLogo(osKey(i.custom ? i.label : '', '') || osKey(`${i.custom ? i.base_label : i.os} ${i.custom ? '' : i.label}`, '')
-  || (i.kind === 'iso' ? 'iso' : i.custom ? 'custom' : i.family === 'windows' ? 'windows' : 'linux'), size);
+// An image that was given an operating system when it was added shows that system's mark.
+const imageLogo = (i, size) => osLogo((i.os_icon && i.os_icon !== 'custom' && i.os_icon !== 'linux' ? i.os_icon : '') || osKey(i.custom ? i.label : '', '') || osKey(`${i.custom ? i.base_label : i.os} ${i.custom ? '' : i.label}`, '')
+  || (i.os_icon === 'linux' ? 'linux' : i.kind === 'iso' ? 'iso' : i.custom ? 'custom' : i.family === 'windows' ? 'windows' : 'linux'), size);
 const vmLogo = (vm, size) => osLogo(osKey(vm.os, vm.family === 'windows' ? 'windows' : 'linux'), size);
 const osGroupLogo = (os, size) => osLogo(os === 'My images' ? 'custom' : os === 'ISO installers' ? 'iso' : osKey(os, 'linux'), size);
 
@@ -758,7 +774,7 @@ function renderImages() {
         <tbody>${images ? images.map((i) => `<tr>
           <td class="name">${imageLogo(i, 22)}${esc(i.label)}</td>${regionCells(node)}
           <td><span class="badge ${i.custom ? 'active' : ''}">${imageType(i)}</span></td>
-          <td>${esc(i.custom ? i.base_label : i.os + ' ' + i.version)}</td>
+          <td class="nowrap">${i.custom ? `${osLogo(i.os_icon || osKey(i.base_label, i.family === 'windows' ? 'windows' : 'linux'), 18)}${esc(i.os_label || i.base_label)}` : esc(i.os + ' ' + i.version)}</td>
           <td>${esc(i.storage || '-')}</td>
           <td class="mono wrap">${esc(i.path || '-')}${!i.custom && i.downloaded === false ? '<br><span class="muted">not downloaded yet; fetched at the first launch</span>' : ''}</td>
           <td>${i.size_mb ? `${i.size_mb.toLocaleString()} MB` : '-'}</td>
@@ -770,19 +786,27 @@ function renderImages() {
 }
 
 // The "Add image or ISO" form. "preset" fills it for a file picked on the Storage page.
-const OS_CHOICES = () => [...(state.images && state.images.length ? state.images : []).filter((i) => !i.custom).map((i) => [i.id, i.label]), ['generic-linux', 'Other Linux']];
+// The operating systems an image can be marked as: "Custom image" first, then the others in their groups.
+function osTypeOptions(chosen) {
+  const types = state.osTypes || [];
+  const option = (t) => `<option value="${esc(t.id)}" ${t.id === chosen ? 'selected' : ''}>${esc(t.label)}</option>`;
+  return types.filter((t) => !t.group).map(option).join('')
+    + [...new Set(types.filter((t) => t.group).map((t) => t.group))].map((g) => `<optgroup label="${esc(g)}">${types.filter((t) => t.group === g).map(option).join('')}</optgroup>`).join('');
+}
 async function showImageForm(preset = {}) {
   const node = preset.node || (state.nodes.find((n) => n.online) || {}).name;
   if (!node) { toast('No node is online.', true); return; }
   if (!state.images || !state.images.length) { try { state.images = await api('/images'); } catch (err) { state.images = []; } }
+  if (!state.osTypes) { try { state.osTypes = await api('/os-types'); } catch (err) { state.osTypes = [{ id: 'custom', label: 'Custom image', group: '', icon: 'custom', family: 'linux' }]; } }
   await loadStorage(node);
-  store.img = { node, storage: preset.storage || 'default', name: '', kind: preset.kind || 'disk', base: 'ubuntu-24.04', mode: preset.file ? 'file' : 'url', url: '', file: preset.file || '', busy: '' };
+  store.img = { node, storage: preset.storage || 'default', name: '', kind: preset.kind || 'disk', os: 'custom', mode: preset.file ? 'file' : 'url', url: '', file: preset.file || '', busy: '' };
   drawImageForm();
 }
 function drawImageForm() {
   const img = store.img;
   const pools = (state.storage || {})[img.node] || [];
   const iso = img.kind === 'iso';
+  const chosenOs = (state.osTypes || []).find((t) => t.id === img.os) || (state.osTypes || [])[0] || { id: 'custom', label: 'Custom image', icon: 'custom', family: 'linux' };
   openDrawer(img.file ? 'Use a file as an image' : 'Add image or ISO', `
     <div class="row">
       <label class="field"><span>Node</span><select data-bind="img.node" data-img-redraw="node" ${img.file ? 'disabled' : ''}>${state.nodes.filter((n) => n.online).map((n) => `<option ${n.name === img.node ? 'selected' : ''}>${esc(n.name)}</option>`).join('')}</select></label>
@@ -792,8 +816,11 @@ function drawImageForm() {
     <div class="row">
       <label class="field"><span>Type</span><select data-bind="img.kind" data-img-redraw ${img.file ? 'disabled' : ''}>
         <option value="disk" ${iso ? '' : 'selected'}>Disk image (qcow2, img, raw)</option><option value="iso" ${iso ? 'selected' : ''}>ISO installer</option></select></label>
-      <label class="field"><span>Operating system</span><select data-bind="img.base">${OS_CHOICES().map(([id, label]) => `<option value="${id}" ${id === img.base ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select></label>
+      <label class="field"><span>Operating system</span><select data-bind="img.os" data-img-redraw aria-describedby="img-os-shown">${osTypeOptions(img.os)}</select></label>
     </div>
+    <div class="os-chosen" id="img-os-shown">${osLogo(chosenOs.icon, 34)}<div><strong>${esc(chosenOs.label)}</strong><br>
+      <span class="muted">${chosenOs.id === 'custom' ? 'No particular system. Pick the system from the list above to show its mark on the Images and Launch pages.'
+        : `Shown with this mark on the Images and Launch pages. Started as a ${chosenOs.family === 'windows' ? 'Windows' : 'Linux-style'} system.`}</span></div></div>
     <p class="hint">${iso ? 'An instance launched from an ISO starts the installer: you install the system yourself in the console. Nothing is set up automatically.'
       : 'A disk image must be a ready system that configures itself on first start (a "cloud image" with cloud-init for Linux, a Sysprep image for Windows).'}</p>
     ${img.file ? `<p>File in storage: <code>${esc(img.file)}</code>. It stays where it is; the portal only remembers it as an image.</p>` : `
@@ -811,7 +838,7 @@ async function saveImage(button) {
   syncInputs();
   const img = store.img;
   const fail = (message) => { $('#img-error').textContent = message; button.disabled = false; };
-  const spec = { name: img.name.trim(), kind: img.kind, base: img.base, storage: img.storage };
+  const spec = { name: img.name.trim(), kind: img.kind, os_type: img.os, storage: img.storage };
   $('#img-error').textContent = '';
   button.disabled = true;
   if (img.mode === 'upload' && !img.file) {
@@ -1406,8 +1433,8 @@ function drawLaunch() {
       ${section(2, 'Operating system image', '', `<div class="choices">${osNames.map((os) => `<button type="button" class="choice ${os === form.os ? 'selected' : ''}" data-act="pick-os" data-id="${esc(os)}">
           <strong>${osGroupLogo(os, 22)}${esc(os)}</strong><small>${state.images.filter((i) => i.os === os).map((i) => esc(i.version)).join(', ')}</small></button>`).join('')}</div>
         <div class="row" style="margin-top:12px">
-          <label class="field"><span>Version</span><select data-bind="form.image" data-redraw="image">${state.images.filter((i) => i.os === form.os).map((i) => `<option value="${i.id}" ${i.id === form.image ? 'selected' : ''}>${esc(i.label)}</option>`).join('')}</select>
-            <div class="hint">${esc(image.note)}.${linux ? '' : ' Evaluation media: you activate it with your own licence.'}</div></label>
+          <label class="field"><span>Version</span><select data-bind="form.image" data-redraw="image">${state.images.filter((i) => i.os === form.os).map((i) => `<option value="${i.id}" ${i.id === form.image ? 'selected' : ''}>${esc(i.label)}${i.custom && i.os_label ? ` (${esc(i.os_label)})` : ''}</option>`).join('')}</select>
+            <div class="hint">${image.custom ? `${imageLogo(image, 18)}` : ''}${esc(image.note)}.${linux ? '' : ' Evaluation media: you activate it with your own licence.'}</div></label>
         </div>`)}
 
       ${section(3, 'Instance type', '', `<div class="row">
@@ -1491,7 +1518,7 @@ function drawSummary() {
   $('#f-summary').innerHTML = `<h2>Summary</h2>
     <dl class="kv summary">
       <dt>Name</dt><dd>${esc(form.name) || '<span class="muted">not set</span>'}</dd>
-      <dt>Image</dt><dd>${imageLogo(image, 18)}${esc(image.label)}</dd>
+      <dt>Image</dt><dd>${imageLogo(image, 18)}${esc(image.label)}${image.custom && image.os_label ? `<br><span class="muted">${esc(image.os_label)}</span>` : ''}</dd>
       <dt>Type</dt><dd>${esc(size.id)}<br><span class="muted">${size.vcpus} vCPU, ${size.memory} GB</span></dd>
       <dt>Storage</dt><dd>${form.disk} GB root${volumes ? ' + ' + volumes : ''}</dd>
       <dt>Network</dt><dd>${esc(form.nics.map((n) => n.network).join(', ') || 'none')}</dd>

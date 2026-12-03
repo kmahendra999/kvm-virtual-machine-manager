@@ -268,7 +268,7 @@ ROLES = {
                    "permissions": list(PERMISSIONS)},
 }
 ROUTE_PERMS = [
-    ("GET", r"/api/(me|roles|tenants|regions|nodes|networks|pools|firewall-groups|directories|images|jobs|vms|keys|storage|scripts)", "instances.view"),
+    ("GET", r"/api/(me|roles|tenants|regions|nodes|networks|pools|firewall-groups|directories|images|os-types|jobs|vms|keys|storage|scripts)", "instances.view"),
     ("*", r"/api/directories/.+", "infra.manage"),
     ("*", r"/api/scripts(/[^/]+)?", "instances.create"),
     ("GET", r"/api/vms/[^/]+/[^/]+/startup-log", "instances.operate"),
@@ -3769,7 +3769,52 @@ def storage_files(node_name: str, name: str):
 CUSTOM_DIR = IMAGE_DIR + "/custom"
 GENERIC_LINUX = {"id": "generic-linux", "os": "Linux", "version": "other", "label": "Other Linux", "family": "linux",
                  "login": "labadmin", "min_memory_mb": 1024, "min_disk_gb": 5, "note": LINUX_NOTE}
-BASES = IMAGES + [GENERIC_LINUX]          # what an uploaded image or ISO can say it is; the last is not a launchable image itself
+BASES = IMAGES + [GENERIC_LINUX]          # how an uploaded image or ISO is started; the last is not a launchable image itself
+# What an uploaded image or ISO can say it is: (id, name, group, how it is started (one of BASES), mark shown beside it).
+# The name and the mark are for people; the "how it is started" part decides the virtual hardware and the first-start set-up.
+OS_TYPES = [dict(zip(("id", "label", "group", "base", "icon"), row)) for row in [
+    ("custom", "Custom image", "", "generic-linux", "custom"),
+    ("ubuntu-24.04", "Ubuntu Server 24.04 LTS", "Ubuntu", "ubuntu-24.04", "ubuntu"), ("ubuntu-22.04", "Ubuntu Server 22.04 LTS", "Ubuntu", "ubuntu-22.04", "ubuntu"),
+    ("ubuntu-20.04", "Ubuntu Server 20.04 LTS", "Ubuntu", "generic-linux", "ubuntu"), ("ubuntu-18.04", "Ubuntu Server 18.04 LTS", "Ubuntu", "generic-linux", "ubuntu"),
+    ("debian-13", "Debian 13 (trixie)", "Debian", "generic-linux", "debian"), ("debian-12", "Debian 12 (bookworm)", "Debian", "generic-linux", "debian"),
+    ("debian-11", "Debian 11 (bullseye)", "Debian", "generic-linux", "debian"),
+    ("rhel-10", "Red Hat Enterprise Linux 10", "Red Hat family", "generic-linux", "redhat"), ("rhel-9", "Red Hat Enterprise Linux 9", "Red Hat family", "generic-linux", "redhat"),
+    ("rhel-8", "Red Hat Enterprise Linux 8", "Red Hat family", "generic-linux", "redhat"),
+    ("rocky-10", "Rocky Linux 10", "Red Hat family", "generic-linux", "rocky"), ("rocky-9", "Rocky Linux 9", "Red Hat family", "generic-linux", "rocky"),
+    ("rocky-8", "Rocky Linux 8", "Red Hat family", "generic-linux", "rocky"),
+    ("almalinux-10", "AlmaLinux 10", "Red Hat family", "generic-linux", "alma"), ("almalinux-9", "AlmaLinux 9", "Red Hat family", "almalinux-9", "alma"),
+    ("almalinux-8", "AlmaLinux 8", "Red Hat family", "generic-linux", "alma"),
+    ("centos-stream-10", "CentOS Stream 10", "Red Hat family", "generic-linux", "centos"), ("centos-stream-9", "CentOS Stream 9", "Red Hat family", "centos-stream-9", "centos"),
+    ("centos-7", "CentOS 7", "Red Hat family", "generic-linux", "centos"),
+    ("oracle-9", "Oracle Linux 9", "Red Hat family", "generic-linux", "oracle"), ("oracle-8", "Oracle Linux 8", "Red Hat family", "generic-linux", "oracle"),
+    ("fedora", "Fedora Server", "Red Hat family", "generic-linux", "fedora"), ("fedora-coreos", "Fedora CoreOS", "Red Hat family", "generic-linux", "fedora"),
+    ("amazon-2023", "Amazon Linux 2023", "Red Hat family", "generic-linux", "amazon"), ("amazon-2", "Amazon Linux 2", "Red Hat family", "generic-linux", "amazon"),
+    ("sles-15", "SUSE Linux Enterprise Server 15", "SUSE", "generic-linux", "suse"), ("opensuse-leap", "openSUSE Leap", "SUSE", "generic-linux", "suse"),
+    ("opensuse-tumbleweed", "openSUSE Tumbleweed", "SUSE", "generic-linux", "suse"),
+    ("arch", "Arch Linux", "Other Linux", "generic-linux", "arch"), ("alpine", "Alpine Linux", "Other Linux", "generic-linux", "alpine"),
+    ("gentoo", "Gentoo", "Other Linux", "generic-linux", "gentoo"), ("kali", "Kali Linux", "Other Linux", "generic-linux", "kali"),
+    ("mint", "Linux Mint", "Other Linux", "generic-linux", "mint"), ("manjaro", "Manjaro", "Other Linux", "generic-linux", "manjaro"),
+    ("slackware", "Slackware", "Other Linux", "generic-linux", "slackware"), ("nixos", "NixOS", "Other Linux", "generic-linux", "nixos"),
+    ("void", "Void Linux", "Other Linux", "generic-linux", "void"), ("deepin", "Deepin", "Other Linux", "generic-linux", "deepin"),
+    ("openeuler", "openEuler", "Other Linux", "generic-linux", "openeuler"), ("photon", "VMware Photon OS", "Other Linux", "generic-linux", "photon"),
+    ("flatcar", "Flatcar Container Linux", "Other Linux", "generic-linux", "flatcar"), ("talos", "Talos Linux", "Other Linux", "generic-linux", "talos"),
+    ("proxmox", "Proxmox VE", "Appliances and network systems", "generic-linux", "proxmox"), ("truenas", "TrueNAS", "Appliances and network systems", "generic-linux", "truenas"),
+    ("pfsense", "pfSense", "Appliances and network systems", "generic-linux", "pfsense"), ("opnsense", "OPNsense", "Appliances and network systems", "generic-linux", "opnsense"),
+    ("vyos", "VyOS", "Appliances and network systems", "generic-linux", "vyos"), ("routeros", "MikroTik RouterOS", "Appliances and network systems", "generic-linux", "routeros"),
+    ("openwrt", "OpenWrt", "Appliances and network systems", "generic-linux", "openwrt"),
+    ("freebsd", "FreeBSD", "BSD", "generic-linux", "freebsd"), ("openbsd", "OpenBSD", "BSD", "generic-linux", "openbsd"), ("netbsd", "NetBSD", "BSD", "generic-linux", "netbsd"),
+    ("windows-server-2025", "Windows Server 2025", "Windows", "windows-2022", "windows"), ("windows-2022", "Windows Server 2022", "Windows", "windows-2022", "windows"),
+    ("windows-2019", "Windows Server 2019", "Windows", "windows-2019", "windows"), ("windows-server-2016", "Windows Server 2016", "Windows", "windows-2019", "windows"),
+    ("windows-11", "Windows 11", "Windows", "windows-11", "windows"), ("windows-10", "Windows 10", "Windows", "windows-11", "windows"),
+    ("generic-linux", "Other Linux", "Other", "generic-linux", "linux"), ("other", "Other operating system", "Other", "generic-linux", "custom"),
+]]
+OS_TYPE_BY_ID = {entry["id"]: entry for entry in OS_TYPES}
+
+
+@app.get("/api/os-types")
+def os_types():
+    """The operating systems an uploaded image or ISO can be marked as, in the order the form offers them."""
+    return [dict(entry, family=next(b["family"] for b in BASES if b["id"] == entry["base"])) for entry in OS_TYPES]
 URL_RE = re.compile(r"^https?://[^\s'\"<>\\]{4,2000}$")
 FINISH_UPLOAD = r"""set -e
 d="$1"; n="$2"; kind="$3"; part="$d/$n.part"
@@ -3843,13 +3888,17 @@ def custom_images(node: dict, fresh: bool = False) -> list:
         except (ValueError, KeyError, StopIteration):
             continue
         iso = meta.get("kind") == "iso"
+        marked = OS_TYPE_BY_ID.get(meta.get("os_type") or "")      # what the person who added it said it is; older images have only a base
+        os_label = marked["label"] if marked else base["label"]
+        named = "the system" if marked and marked["id"] in ("custom", "other") else os_label      # "Custom image" is not the name of a system
         storage = next((s["name"] for s in storages if folder == s["images_path"]),
                        next((s["name"] for s in storages if s["holds_downloads"]), "default"))
         images.append({"id": f"custom:{meta['name']}", "os": "ISO installers" if iso else "My images", "version": meta["name"],
                        "label": meta["name"], "family": base["family"], "login": base["login"],
                        "min_memory_mb": base["min_memory_mb"], "min_disk_gb": meta["disk_gb"],
-                       "note": (f"Installs {base['label']} by hand from the ISO: nothing is set up automatically; use the console"
-                                if iso else f"Custom image based on {base['label']}"),
+                       "note": (f"Installs {named} by hand from the ISO: nothing is set up automatically; use the console"
+                                if iso else "Custom image" if named == "the system" else f"Custom image: {os_label}"),
+                       "os_type": marked["id"] if marked else None, "os_label": os_label, "os_icon": marked["icon"] if marked else None,
                        "custom": True, "kind": "iso" if iso else "disk", "uploaded": folder != own, "storage": storage,
                        "base": meta["base"], "base_label": base["label"], "source": meta.get("source"),
                        "created": meta.get("created"), "created_by": meta.get("created_by"), "size_mb": meta.get("size_mb"), "external": bool(meta.get("path")),
@@ -4057,7 +4106,8 @@ def delete_image(node_name: str, image_name: str):
 class UploadSpec(BaseModel):
     name: str
     kind: str = "disk"                 # "disk" (a ready disk image) or "iso" (an installer)
-    base: str = "generic-linux"        # which operating system it is
+    base: str = "generic-linux"        # how it is started; set from os_type when that is given
+    os_type: Optional[str] = None      # which operating system it is, one of OS_TYPES
     storage: str = "default"
     url: Optional[str] = None          # fetch from this address ...
     file: Optional[str] = None         # ... or use this file that already lies in the storage
@@ -4070,6 +4120,10 @@ def check_upload(node_name: str, spec: UploadSpec) -> tuple:
         raise HTTPException(400, "Image name: lowercase letters, digits and '-', at most 30 characters.")
     if spec.kind not in ("disk", "iso"):
         raise HTTPException(400, "Type must be a disk image or an ISO installer.")
+    if spec.os_type:
+        if spec.os_type not in OS_TYPE_BY_ID:
+            raise HTTPException(400, "Choose the operating system from the list.")
+        spec.base = OS_TYPE_BY_ID[spec.os_type]["base"]
     base = next((i for i in BASES if i["id"] == spec.base), None)
     if base is None:
         raise HTTPException(400, "Unknown operating system.")
@@ -4087,6 +4141,8 @@ def write_image_meta(node: dict, folder: str, spec: UploadSpec, base: dict, size
             "disk_gb": max(base["min_disk_gb"] if spec.kind == "iso" else 1, -(-virtual // 1024 ** 3)), **stamp()}
     if path:
         meta["path"] = path
+    if spec.os_type:
+        meta["os_type"] = spec.os_type
     saved = node_run(node, ["sudo", "sh", "-c", f"mkdir -p {shlex.quote(folder)} && cat > {shlex.quote(folder)}/{spec.name}.json"],
                      input_text=json.dumps(meta) + "\n")
     if saved.returncode != 0:
@@ -4175,9 +4231,9 @@ def add_upload(body: UploadSpec, node: str):
 
 
 @app.post("/api/uploads/file")
-async def upload_file(request: Request, node: str, name: str, kind: str = "disk", base: str = "generic-linux", storage: str = "default"):
+async def upload_file(request: Request, node: str, name: str, kind: str = "disk", base: str = "generic-linux", storage: str = "default", os_type: Optional[str] = None):
     """Receives a file from the browser and writes it straight into the storage on the node."""
-    spec = UploadSpec(name=name, kind=kind, base=base, storage=storage)
+    spec = UploadSpec(name=name, kind=kind, base=base, storage=storage, os_type=os_type)
     target, folder, base_image = await run_in_threadpool(check_upload, node, spec)
     part = f"{folder}/{name}.part"
     command = f"mkdir -p {shlex.quote(folder)} && cat > {shlex.quote(part)}"

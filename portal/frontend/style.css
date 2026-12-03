@@ -126,6 +126,8 @@ tr.clickable:hover .name { text-decoration: underline; }
 .overlay { position: fixed; inset: 0; background: rgba(8, 12, 22, .55); display: flex; justify-content: flex-end; z-index: 10; }
 .overlay[hidden] { display: none; }
 .drawer { width: min(620px, 100%); height: 100%; background: var(--panel); display: flex; flex-direction: column; box-shadow: var(--shadow); }
+.os-chosen { display: flex; align-items: center; gap: 12px; margin: 2px 0 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+.os-chosen .os-logo { flex: none; margin: 0; }
 .hw-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-bottom: 8px; font-size: 13px; color: var(--muted); }
 .hw-legend strong, .hw-tip strong { color: var(--text); }
 .hw-legend i, .hw-tip i { display: inline-block; width: 12px; height: 3px; border-radius: 2px; margin-right: 6px; vertical-align: middle; }
