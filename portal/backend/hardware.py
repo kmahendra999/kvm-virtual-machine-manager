@@ -42,6 +42,8 @@ core.PERMISSIONS.update({
 })
 core.ROLES["superadmin"]["permissions"] = list(core.PERMISSIONS)
 core.ROUTE_PERMS[:0] = [
+    # the controller's own settings (accounts, SNMP community), the server's screen and its diagnostics: not for who only looks
+    ("GET", r"/api/hardware/[^/]+/(settings|screen|diagnostics/result)", "hardware.manage"),
     ("GET", r"/api/hardware(/.*)?", "hardware.view"),
     ("POST", r"/api/hardware/[^/]+/(power|led)", "hardware.operate"),
     ("*", r"/api/hardware(/.*)?", "hardware.manage"),
@@ -352,6 +354,9 @@ def change_server(name: str, body: ServerChange, request: Request):
     check_placement(region, node, request.state.user)
     check_node_free(node, name)
     host, user = check_address(body.host or server["host"], body.user or server["user"])
+    if host != server["host"] and not body.password:
+        # the saved password goes to whatever answers at the address: never to a new address without typing it again
+        raise HTTPException(400, "The address changed: type the password of the controller account again.")
     password = body.password or server["password"]
     changed = (host, user, password) != (server["host"], server["user"], server["password"]) or body.accept_certificate
     found = sign_in_check(Redfish(host, user, password, None if body.accept_certificate or host != server["host"] else server.get("fingerprint"))) if changed else None

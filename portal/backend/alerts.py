@@ -75,10 +75,19 @@ def rule_setting(config: dict, rule: str) -> dict:
 
 
 # ---------------------------------------------------------------- sending ---
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A webhook answers by itself. One that sends the portal on to another address is not followed there."""
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_opener = urllib.request.build_opener(NoRedirect)
+
+
 def post_json(url: str, payload: dict):
     request = urllib.request.Request(url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json", "User-Agent": "kvm-portal"}, method="POST")
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
+        with _opener.open(request, timeout=15) as response:
             if response.status >= 300:
                 raise RuntimeError(f"the receiver answered {response.status}")
     except urllib.error.HTTPError as exc:
@@ -300,6 +309,9 @@ def save_channel(cid: str, body: Channel):
             if not ADDRESS_RE.match(smtp.sender.strip()) or not 1 <= len(recipients) <= 20 or any(not ADDRESS_RE.match(a) for a in recipients):
                 raise HTTPException(400, "Give a sender address and one to twenty recipient addresses, such as noc@example.com.")
             saved_password = (old.get("smtp") or {}).get("password") if old.get("kind") == "email" else None
+            if saved_password and not smtp.password and (old["smtp"].get("host"), old["smtp"].get("port")) != (host, smtp.port):
+                # the saved password goes to whatever answers there: never to another mail server without typing it again
+                raise HTTPException(400, "The mail server changed: type the password of the mail account again.")
             channel["smtp"] = {"host": host, "port": smtp.port, "security": smtp.security, "user": smtp.user.strip(), "password": smtp.password or saved_password or "",
                                "sender": smtp.sender.strip(), "to": recipients}
         else:

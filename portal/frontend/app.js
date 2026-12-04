@@ -547,7 +547,7 @@ function nodeCapacityCard(online, sum) {
 
 // "NAT (internet access)", "VLAN 10 on eno1", or the plain mode of a network.
 const netKind = (net) => (net.mode === 'nat' ? 'NAT (internet access)'
-  : net.mode === 'bridge' ? `VLAN${net.vlan ? ' ' + net.vlan : ''}${net.trunk ? ' on ' + esc(net.trunk) : net.vlan ? '' : ' (bridge)'}` : esc(net.mode));
+  : net.mode === 'bridge' ? `VLAN${net.vlan ? ' ' + esc(net.vlan) : ''}${net.trunk ? ' on ' + esc(net.trunk) : net.vlan ? '' : ' (bridge)'}` : esc(net.mode));
 
 // The physical server a node runs on, from the Hardware section: its health and power, and a way to link or unlink it.
 function nodeHardware(n) {
@@ -779,8 +779,8 @@ function renderImages() {
           <td class="nowrap">${i.custom ? `${osLogo(i.os_icon || osKey(i.base_label, i.family === 'windows' ? 'windows' : 'linux'), 18)}${esc(i.os_label || i.base_label)}` : esc(i.os + ' ' + i.version)}</td>
           <td>${esc(i.storage || '-')}</td>
           <td class="mono wrap">${esc(i.path || '-')}${!i.custom && i.downloaded === false ? '<br><span class="muted">not downloaded yet; fetched at the first launch</span>' : ''}</td>
-          <td>${i.size_mb ? `${i.size_mb.toLocaleString()} MB` : '-'}</td>
-          <td>${i.min_disk_gb} GB</td>
+          <td>${Number(i.size_mb) ? `${Number(i.size_mb).toLocaleString()} MB` : '-'}</td>
+          <td>${esc(i.min_disk_gb)} GB</td>
           <td class="wrap">${esc(i.source || '-')}</td><td class="nowrap">${i.custom ? made(i) : '<span class="muted">built-in</span>'}</td>
           <td class="actions">${i.custom ? `<button class="small danger" data-act="image-delete" data-node="${esc(node.name)}" data-name="${esc(i.label)}">Delete</button>` : ''}</td>
         </tr>`).join('') : '<tr><td colspan="12" class="muted">Loading...</td></tr>'}</tbody></table></div>`;
@@ -1517,7 +1517,7 @@ function drawLaunch() {
             <option value="">Local accounts on this instance</option>
             ${dirs.map((d) => `<option value="${esc(d.name)}" ${d.name === form.directory ? 'selected' : ''}>Active Directory: ${esc(d.domain)} (${esc(d.name)})</option>`).join('')}</select>
             <div class="hint">${dirs.length ? 'With Active Directory the instance joins the domain while it is set up, and the users of the domain sign in.'
-              : `No Active Directory domain is set up yet. ${can('infra.manage') ? 'Add one on the <a href="#directories">Active Directory</a> page.' : 'An administrator adds one on the Active Directory page.'}`}</div></label><div></div></div>`}
+              : `No Active Directory domain is set up yet. ${can('infra.manage') ? 'Add one on the <a href="#directories">Active Directory</a> page.' : can('directories.join') ? 'An administrator adds one on the Active Directory page.' : 'Your role does not include joining instances to a domain.'}`}</div></label><div></div></div>`}
         ${dir ? `<div class="panel box" style="margin-bottom:10px"><div class="box-body"><dl class="kv health">
             <dt>Domain</dt><dd>${esc(dir.domain)}</dd>
             <dt>Name servers</dt><dd class="mono">${esc(dir.dns.join(', '))}</dd>

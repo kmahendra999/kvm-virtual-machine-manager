@@ -204,7 +204,7 @@ function drawHwServer() {
     <div class="panel" style="margin-bottom:16px"><div class="hw-head"><div><strong class="name">${esc(server.name)}</strong>
         <span class="muted">${esc([server.model, server.service_tag, server.controller].filter(Boolean).join(' · '))}</span></div>
       <span class="muted mono">${esc(server.host || '')}</span></div>
-      <div class="tabs" role="tablist">${HW_TABS.map(([key, label]) => `<button role="tab" aria-selected="${key === hw.tab}" class="tab ${key === hw.tab ? 'active' : ''}" data-act="hw-tab" data-id="${key}">${label}</button>`).join('')}</div></div>
+      <div class="tabs" role="tablist">${HW_TABS.filter(([key]) => key !== 'idrac' || can('hardware.manage')).map(([key, label]) => `<button role="tab" aria-selected="${key === hw.tab}" class="tab ${key === hw.tab ? 'active' : ''}" data-act="hw-tab" data-id="${key}">${label}</button>`).join('')}</div></div>
     ${body}</div>`;
 }
 
@@ -506,7 +506,7 @@ function drawHwMaintenance() {
         <div class="line-item"><span style="width:150px">From the catalogue</span>${m.catalogue.length ? `<select id="hw-fw-cat" aria-label="Update file from the catalogue" style="flex:1">${m.catalogue.map((f) => `<option value="${esc(f.id)}">${esc([f.component, f.version].filter(Boolean).join(' ') || f.filename)} (${esc(f.filename)}${f.models ? ', for ' + esc(f.models) : ''})</option>`).join('')}</select><button class="small" data-act="hw-fw-cat">Update</button>`
           : '<span class="muted" style="flex:1">The catalogue is empty. <a href="#firmware">Add update files to the firmware catalogue</a> to pick them here.</span>'}</div>
         <p class="hint" id="hw-fw-note">Follow the update under Logs and jobs, Job queue. Do not power the server off while a firmware job runs.</p></div>` : ''}</div>
-    ${m.changes ? box('Screen', `<p class="muted" style="margin-top:0">A picture of what the server's own screen shows, taken by the controller. To work on the screen with keyboard and mouse, open the controller's page and start its virtual console there.</p>
+    ${manage ? box('Screen', `<p class="muted" style="margin-top:0">A picture of what the server's own screen shows, taken by the controller. To work on the screen with keyboard and mouse, open the controller's page and start its virtual console there.</p>
       <div class="toolbar" style="margin-top:0"><button data-act="hw-screen" data-kind="now">Show the screen now</button><button data-act="hw-screen" data-kind="crash">Show the last crash screen</button>
         ${m.host ? `<a href="https://${esc(m.host)}" target="_blank" rel="noopener noreferrer" style="align-self:center">Open the controller's page</a>` : ''}</div>
       ${shot.png ? `<p class="hint">${shot.kind === 'crash' ? 'Last crash screen' : 'Screen'}, taken ${esc(shot.at)}</p><img alt="${shot.kind === 'crash' ? 'Last crash screen of the server' : 'Screen of the server'}" src="data:image/png;base64,${shot.png}" style="max-width:100%;border:1px solid var(--line);border-radius:6px;background:#000">`

@@ -22,6 +22,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -82,7 +83,7 @@ HOST_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
 OSINFO_NS = "{http://libosinfo.org/xmlns/libvirt/domain/1.0}"
 
 libvirt.registerErrorHandler(lambda *_: None, None)   # keep libvirt errors out of stderr
-app = FastAPI(title="KVM Portal")
+app = FastAPI(title="KVM Portal", docs_url=None, redoc_url=None, openapi_url=None)
 
 
 # ------------------------------------------------------------------- auth ---
@@ -93,14 +94,17 @@ COOKIE = "kvm_session"
 SESSION_TTL = 12 * 3600
 USER_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
 MIN_PASSWORD = 10
-MAX_FAILURES, LOCKOUT_SECONDS = 5, 60
+MAX_FAILURES, LOCKOUT_SECONDS = 5, 60                   # per visitor and account
+USER_MAX_FAILURES, USER_LOCKOUT_SECONDS = 20, 600      # per account, wherever the attempts come from
+MAX_BODY = 8 * 1024 * 1024                             # a request that is not a file upload is never larger
+STREAMED_RE = re.compile(r"/api/(uploads/file|admin/logo|firmware/upload|hardware/[^/]+/firmware/upload)")
 sessions: dict = {}
 failures: dict = {}
 
 
 def write_synced(path: Path, text: str):
     """Writes a file and waits until it is on disk, so a crash or power cut right after cannot leave it empty."""
-    with path.open("w") as handle:
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as handle:      # for the portal's account only
         handle.write(text)
         handle.flush()
         os.fsync(handle.fileno())
@@ -142,10 +146,16 @@ def session_user(token: Optional[str]) -> Optional[str]:
     return session["user"]
 
 
-def start_session(response: Response, username: str):
+def start_session(response: Response, username: str, request: Optional[Request] = None):
     token = secrets.token_urlsafe(32)
     sessions[token] = {"user": username, "expires": time.time() + SESSION_TTL}
-    response.set_cookie(COOKIE, token, max_age=SESSION_TTL, httponly=True, samesite="strict")
+    https = request is not None and "https" in (request.url.scheme, request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower())
+    response.set_cookie(COOKIE, token, max_age=SESSION_TTL, httponly=True, samesite="strict", secure=https)
+
+
+def end_sessions(username: str, keep: Optional[str] = None):
+    for token in [t for t, s in sessions.items() if s["user"] == username and t != keep]:
+        del sessions[token]
 
 
 # ------------------------------------------------- who did what, and when ---
@@ -161,7 +171,7 @@ def stamp(user: Optional[str] = None) -> dict:
 
 
 def record(user: str, action: str, target: str = "", ok: bool = True):
-    line = json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "user": user or "unknown", "action": action, "target": target, "ok": ok})
+    line = json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "user": user or "unknown", "action": action[:200], "target": str(target)[:300], "ok": ok})
     with _activity_lock:
         try:
             if ACTIVITY_FILE.exists() and ACTIVITY_FILE.stat().st_size > 5 * 1024 * 1024:      # keep one older file
@@ -252,6 +262,7 @@ PERMISSIONS = {
     "images.manage": "Create and delete custom images",
     "network.manage": "Manage IP pools and firewall groups",
     "infra.manage": "Manage nodes, regions and Active Directory domains",
+    "directories.join": "Launch instances that join an Active Directory domain",
     "access.manage": "Manage users, tenants and who can reach what",
 }
 ROLES = {
@@ -262,9 +273,9 @@ ROLES = {
     "member": {"label": "Member", "description": "Operator, plus launch, change and terminate instances and manage images.",
                "permissions": ["instances.view", "instances.operate", "instances.create", "instances.modify",
                                "instances.delete", "images.manage"]},
-    "admin": {"label": "Administrator", "description": "Member, plus IP pools and firewall groups.",
+    "admin": {"label": "Administrator", "description": "Member, plus IP pools, firewall groups and joining instances to Active Directory.",
               "permissions": ["instances.view", "instances.operate", "instances.create", "instances.modify",
-                              "instances.delete", "images.manage", "network.manage"]},
+                              "instances.delete", "images.manage", "network.manage", "directories.join"]},
     "superadmin": {"label": "Super administrator", "description": "Everything, in every region and tenant, including users, tenants, nodes and regions.",
                    "permissions": list(PERMISSIONS)},
 }
@@ -362,12 +373,12 @@ def check_access(user: dict, method: str, path: str, query_node: Optional[str]) 
         return "Your role does not allow this."
     known_nodes = {n["name"] for n in load_nodes()}
     vm_path = re.match(r"/api/vms/([^/]+)/([^/]+)", path)
-    node_name = vm_path.group(1) if vm_path else query_node
     other = re.match(r"/api/(?:images|nodes|storage|networks)/([^/]+)", path)
-    if node_name is None and other:
-        node_name = other.group(1)
-    if node_name in known_nodes and not allowed(user["regions"], node_region(node_name)):
-        return "This is outside the regions you have access to."
+    in_path = vm_path.group(1) if vm_path else other.group(1) if other and other.group(1) in known_nodes else None
+    node_name = in_path or query_node
+    for named in {in_path, query_node}:               # a node in the address and one named beside it: both must be within reach
+        if named in known_nodes and not allowed(user["regions"], node_region(named)):
+            return "This is outside the regions you have access to."
     pool_path = re.match(r"/api/pools/([^/]+)/", path)
     if pool_path and not allowed(user["regions"], pool_path.group(1)):
         return "This is outside the regions you have access to."
@@ -386,21 +397,57 @@ async def require_login(request: Request, call_next):
     path = request.url.path
     # For the activity log: the names in a change request (never the whole body; passwords are not kept).
     changing = path.startswith("/api/") and request.method in ("POST", "PUT", "DELETE")
-    sent = dict(request.query_params) if changing else {}
-    if changing and "json" in request.headers.get("content-type", "") and int(request.headers.get("content-length") or 0) <= 200000:
-        try:
-            parsed = json.loads(await request.body() or b"{}")
-            sent.update(parsed if isinstance(parsed, dict) else {})
-        except ValueError:
-            pass
-    what = describe(request.method, path, sent) if changing else None
-    who = session_user(request.cookies.get(COOKIE)) or str(sent.get("username") or "").strip().lower()[:40]
+    signed_in = session_user(request.cookies.get(COOKIE))
+    signing_in = path in ("/api/auth/login", "/api/auth/setup")
+    known = bool(signed_in) or signing_in        # only these are read and written down: a stranger cannot fill the log or the memory
+    sent = dict(request.query_params) if changing and known else {}
+    if changing and not STREAMED_RE.fullmatch(path):
+        length = request.headers.get("content-length") or "0"
+        if not length.isdigit() or int(length) > (MAX_BODY if signed_in else 20000):
+            return secured(JSONResponse({"detail": "The request is too large."}, status_code=413))
+        if known:
+            body = await limited_body(request, MAX_BODY if signed_in else 20000)
+            if body is None:
+                return secured(JSONResponse({"detail": "The request is too large."}, status_code=413))
+            if "json" in request.headers.get("content-type", "") and len(body) <= 200000:
+                try:
+                    parsed = json.loads(body or b"{}")
+                    sent.update(parsed if isinstance(parsed, dict) else {})
+                except ValueError:
+                    pass
+    what = describe(request.method, path, sent) if changing and known else None
+    who = signed_in or (str(sent.get("username") or "").strip().lower()[:40] if signing_in else "")
     acting_user.set(who)
     response = await guarded(request, call_next, path)
-    if changing:
+    if changing and known:
         forget_seen()                      # after any change the next look asks the nodes afresh
     if what:
         record(who, what[0] if response.status_code < 400 else f"{what[0]} (refused or failed)", what[1], response.status_code < 400)
+    return secured(response)
+
+
+async def limited_body(request: Request, most: int) -> Optional[bytes]:
+    """Reads the body of a request up to a limit, also when it comes without a length. None when it is larger."""
+    chunks, size = [], 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > most:
+            return None
+        chunks.append(chunk)
+    request._body = b"".join(chunks)          # what the handler reads afterwards
+    return request._body
+
+
+CONTENT_POLICY = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; "
+                  "font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'")
+
+
+def secured(response):
+    """What every answer tells the browser: no guessing of file types, no framing by other sites, scripts only from the portal."""
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    response.headers.setdefault("Content-Security-Policy", CONTENT_POLICY)
     return response
 
 
@@ -685,7 +732,7 @@ def auth_status(request: Request):
 
 
 @app.post("/api/auth/setup")
-def auth_setup(body: Credentials, response: Response):
+def auth_setup(body: Credentials, request: Request, response: Response):
     """Creates the first account. Refused once any account exists."""
     if load_users():
         raise HTTPException(409, "The portal is already set up. Sign in instead.")
@@ -695,22 +742,41 @@ def auth_setup(body: Credentials, response: Response):
     if len(body.password) < MIN_PASSWORD:
         raise HTTPException(400, f"Password must be at least {MIN_PASSWORD} characters.")
     save_users({username: dict(hash_password(body.password), role="superadmin", **stamp(username))})
-    start_session(response, username)
+    start_session(response, username, request)
     return profile(username)
+
+
+def visitor_address(request: Request) -> str:
+    """The visitor's own address: behind the public link or a proxy that is the forwarded one, not the proxy's."""
+    forwarded = request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for", "").split(",")[0]
+    return forwarded.strip()[:45] or (request.client.host if request.client else "unknown")
 
 
 @app.post("/api/auth/login")
 def auth_login(body: Credentials, request: Request, response: Response):
-    client = request.client.host if request.client else "unknown"
+    # Counted per visitor and account, so that one visitor's mistakes do not lock out everyone who comes through the
+    # same address (a public link, a proxy), and per account, so that many addresses cannot keep guessing one password.
+    now = time.time()
+    username = body.username.strip().lower()[:64]
+    client = (visitor_address(request), username)
+    account = ("*", username)
     count, last = failures.get(client, (0, 0.0))
-    if count >= MAX_FAILURES and time.time() - last < LOCKOUT_SECONDS:
+    total, since = failures.get(account, (0, now))
+    if now - since >= USER_LOCKOUT_SECONDS:
+        total, since = 0, now
+    if count >= MAX_FAILURES and now - last < LOCKOUT_SECONDS:
         raise HTTPException(429, "Too many failed attempts. Wait a minute and try again.")
-    username = body.username.strip().lower()
+    if total >= USER_MAX_FAILURES:
+        raise HTTPException(429, "Too many failed attempts for this account. Wait ten minutes and try again.")
     if not check_password(username, body.password):
-        failures[client] = (count + 1 if time.time() - last < LOCKOUT_SECONDS else 1, time.time())
+        if len(failures) > 20000:
+            failures.clear()
+        failures[client] = (count + 1 if now - last < LOCKOUT_SECONDS else 1, now)
+        failures[account] = (total + 1, since)
         raise HTTPException(401, "Wrong user name or password.")
     failures.pop(client, None)
-    start_session(response, username)
+    failures.pop(account, None)
+    start_session(response, username, request)
     return profile(username)
 
 
@@ -734,8 +800,7 @@ def auth_password(body: PasswordChange, request: Request):
     users = load_users()
     users[username].update(hash_password(body.new))
     save_users(users)
-    for other in [t for t, s in sessions.items() if s["user"] == username and t != token]:
-        del sessions[other]                        # sign out this user's other sessions
+    end_sessions(username, keep=token)             # sign out this user's other sessions
     return {"ok": True}
 
 
@@ -807,6 +872,8 @@ def update_user(username: str, body: UserSpec, request: Request):
         users[username].update(hash_password(body.password))
     users[username].update(access)
     save_users(users)
+    if body.password:                              # a reset password signs the user out wherever the old one was used
+        end_sessions(username, keep=request.cookies.get(COOKIE) if username == request.state.user["user"] else None)
     return {"ok": True}
 
 
@@ -1402,6 +1469,8 @@ def load_directories() -> dict:
 def list_directories(request: Request):
     """The directories, without their join password. Who may not manage them sees only what the launch form shows."""
     manager = can(request.state.user, "infra.manage")
+    if not manager and not can(request.state.user, "directories.join"):
+        return []
     out = []
     for name, d in sorted(load_directories().items()):
         item = {"name": name, "description": d.get("description", ""), "domain": d["domain"], "dns": d["dns"],
@@ -1442,6 +1511,9 @@ def save_directory(name: str, body: Directory):
         directories = load_directories()
         old = directories.get(name, {})
         password = body.join_password if body.join_password else old.get("join_password")
+        if old and not body.join_password and (old.get("domain"), old.get("dns")) != (domain, servers):
+            # the saved password is handed to the machines that the name servers point to: never to new ones without typing it again
+            raise HTTPException(400, "The domain or its name servers changed: type the password of the join account again.")
         if not password:
             raise HTTPException(400, "Give the password of the join account.")
         if len(password) > 127 or any(ord(ch) < 32 for ch in password):
@@ -2793,7 +2865,7 @@ def launch(body: VMCreate, request: Request):
         raise HTTPException(403, "Choose a tenant you have access to.")
     custom = None
     if body.image.startswith("custom:"):
-        custom = next((i for i in custom_images(node, fresh=True) if i["id"] == body.image), None)
+        custom = next((i for i in custom_images(node, fresh=True) if i["id"] == body.image and image_visible(user, i)), None)
         if custom is None:
             raise HTTPException(400, f"That image does not exist on {body.node}.")
     image = next((i for i in (BASES if custom else IMAGES) if i["id"] == (custom["base"] if custom else body.image)), None)
@@ -2830,6 +2902,8 @@ def launch(body: VMCreate, request: Request):
         raise HTTPException(400, "Each additional user needs a different name.")
     directory = None
     if body.directory:
+        if not can(user, "directories.join"):
+            raise HTTPException(403, "Your role does not allow joining instances to an Active Directory domain.")
         directory = load_directories().get(body.directory)
         if directory is None:
             raise HTTPException(400, f"The Active Directory domain '{body.directory}' is not set up in the portal.")
@@ -2962,8 +3036,9 @@ def list_jobs(request: Request):
 
 
 @app.delete("/api/jobs/{job_id}")
-def dismiss_job(job_id: str):
-    if jobs.get(job_id, {}).get("status") != "running":
+def dismiss_job(job_id: str, request: Request):
+    job = jobs.get(job_id)
+    if job and job["status"] != "running" and visible(request.state.user, node_region(job["node"]), job.get("tenant")):
         jobs.pop(job_id, None)
     return {"ok": True}
 
@@ -3830,12 +3905,26 @@ if [ "$kind" = iso ]; then
     echo "OK $(stat -c %s "$d/$n.iso") 0"
 else
     case "$what" in *"ISO 9660"*) fail "This is an ISO installer, not a disk image. Choose the type ISO installer." ;; esac
-    info="$(qemu-img info --output=json "$part" | python3 -c 'import json,sys; i=json.load(sys.stdin); print(i["format"], "backing" if i.get("backing-filename") else "plain")')"
-    case "$info" in *backing) fail "This disk image depends on another file (a backing file) and cannot be used on its own." ;; esac
-    case "$info" in raw*) case "$what" in *"boot sector"*|*"partition"*) ;; *) fail "This does not look like a disk image." ;; esac ;; esac
+    # An image may consist of itself only. One that names other files (a backing file, a data file, the extents of a
+    # VMDK description) would make the node read those files, whatever they are, into the image: refused.
+    info="$(qemu-img info --output=json "$part" | python3 -c '
+import json, sys
+i = json.load(sys.stdin); part = sys.argv[1]; fmt = str(i.get("format"))
+spec = (i.get("format-specific") or {}).get("data") or {}
+linked = (i.get("backing-filename") or i.get("full-backing-filename") or spec.get("data-file")
+          or any(e.get("filename") != part for e in spec.get("extents") or [])
+          or fmt == "vmdk" and spec.get("create-type") not in ("monolithicSparse", "streamOptimized"))
+print(fmt, "unknown" if fmt not in ("raw", "qcow2", "vmdk", "vpc", "vhdx", "vdi") else "linked" if linked else "plain")' "$part")" || fail "This file cannot be read as a disk image."
+    fmt="${info%% *}"
     case "$info" in
-        qcow2*) mv "$part" "$d/$n.qcow2" ;;
-        *) qemu-img convert -O qcow2 "$part" "$d/$n.qcow2"; rm -f "$part" ;;
+        *" plain") ;;
+        *" linked") fail "This disk image depends on other files (a backing file or separate data files) and cannot be used on its own." ;;
+        *) fail "This kind of disk image cannot be used. Use qcow2, raw, VMDK (a single file), VHD, VHDX or VDI." ;;
+    esac
+    case "$info" in raw*) case "$what" in *"boot sector"*|*"partition"*) ;; *) fail "This does not look like a disk image." ;; esac ;; esac
+    case "$fmt" in
+        qcow2) mv "$part" "$d/$n.qcow2" ;;
+        *) qemu-img convert -f "$fmt" -O qcow2 "$part" "$d/$n.qcow2"; rm -f "$part" ;;
     esac
     chmod 644 "$d/$n.qcow2"
     echo "OK $(stat -c %s "$d/$n.qcow2") $(qemu-img info --output=json "$d/$n.qcow2" | python3 -c 'import json,sys; print(json.load(sys.stdin)["virtual-size"])')"
@@ -3886,7 +3975,13 @@ def custom_images(node: dict, fresh: bool = False) -> list:
         try:
             meta = json.loads(line)
             base = next(i for i in BASES if i["id"] == meta["base"])
-        except (ValueError, KeyError, StopIteration):
+            # these files lie on the node: nothing in them is taken as it is
+            if not NAME_RE.match(meta["name"]):
+                continue
+            disk_gb, size_mb = int(meta["disk_gb"]), meta.get("size_mb")
+            size_mb = int(size_mb) if isinstance(size_mb, (int, float)) else None
+            tenants = [t for t in meta.get("tenants") or [] if isinstance(t, str)]
+        except (ValueError, KeyError, StopIteration, TypeError, AttributeError):
             continue
         iso = meta.get("kind") == "iso"
         marked = OS_TYPE_BY_ID.get(meta.get("os_type") or "")      # what the person who added it said it is; older images have only a base
@@ -3896,13 +3991,13 @@ def custom_images(node: dict, fresh: bool = False) -> list:
                        next((s["name"] for s in storages if s["holds_downloads"]), "default"))
         images.append({"id": f"custom:{meta['name']}", "os": "ISO installers" if iso else "My images", "version": meta["name"],
                        "label": meta["name"], "family": base["family"], "login": base["login"],
-                       "min_memory_mb": base["min_memory_mb"], "min_disk_gb": meta["disk_gb"],
+                       "min_memory_mb": base["min_memory_mb"], "min_disk_gb": disk_gb, "tenants": tenants,
                        "note": (f"Installs {named} by hand from the ISO: nothing is set up automatically; use the console"
                                 if iso else "Custom image" if named == "the system" else f"Custom image: {os_label}"),
                        "os_type": marked["id"] if marked else None, "os_label": os_label, "os_icon": marked["icon"] if marked else None,
                        "custom": True, "kind": "iso" if iso else "disk", "uploaded": folder != own, "storage": storage,
                        "base": meta["base"], "base_label": base["label"], "source": meta.get("source"),
-                       "created": meta.get("created"), "created_by": meta.get("created_by"), "size_mb": meta.get("size_mb"), "external": bool(meta.get("path")),
+                       "created": meta.get("created"), "created_by": meta.get("created_by"), "size_mb": size_mb, "external": bool(meta.get("path")),
                        "meta_file": f"{folder}/{meta['name']}.json",
                        "path": meta.get("path") or f"{folder}/{meta['name']}.{'iso' if iso else 'qcow2'}"})
     images.sort(key=lambda i: i["label"])
@@ -3920,8 +4015,41 @@ BUILTIN_FILES = {
 }
 
 
+def image_visible(user: dict, image: dict) -> bool:
+    """An image made from a tenant's instance, or added by someone of a tenant, is for those tenants only. Others are shared."""
+    return not image.get("tenants") or any(allowed(user["tenants"], t) for t in image["tenants"])
+
+
+def owner_tenants(user: dict) -> list:
+    return [] if "*" in user["tenants"] else list(user["tenants"])
+
+
+def linked_image(facts: dict, path: str) -> bool:
+    """True when a disk image reaches for other files (a backing file, a data file, the extents of a VMDK description)."""
+    spec = (facts.get("format-specific") or {}).get("data") or {}
+    return bool(facts.get("backing-filename") or facts.get("full-backing-filename") or spec.get("data-file")
+                or any(e.get("filename") != path for e in spec.get("extents") or []))
+
+
+def blocked_host(host: str) -> bool:
+    """Addresses a download must not go to: the node itself and link-local ones (where cloud metadata services listen)."""
+    host = (host or "").strip("[]").lower()
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if not re.fullmatch(r"[0-9a-fx.]+", host):
+            return False                               # a name
+        try:
+            ip = ipaddress.ip_address(socket.inet_aton(host))      # 2130706433, 0x7f.1 and the like
+        except OSError:
+            return True
+    return ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast
+
+
 @app.get("/api/images")
-def list_images(node: Optional[str] = None):
+def list_images(request: Request, node: Optional[str] = None):
     if not node:
         return IMAGES
     target = get_node(node)
@@ -3940,7 +4068,12 @@ def list_images(node: Optional[str] = None):
     for image in IMAGES:
         path = f"{folder}/{BUILTIN_FILES[image['id']]}"
         builtin.append(dict(image, path=path, downloaded=path in sizes, size_mb=sizes.get(path), storage=holder))
-    return builtin + custom_images(target)
+    user = request.state.user
+    manager = can(user, "infra.manage")           # where the files lie on the node is for who manages the nodes
+    own = [image if manager else {k: v for k, v in image.items() if k not in ("meta_file", "path")
+                                  and (k != "source" or image.get("created_by") == user["user"])}
+           for image in custom_images(target) if image_visible(user, image)]
+    return builtin + own
 
 
 class ImageCreate(BaseModel):
@@ -4038,6 +4171,8 @@ def capture_image(job: dict, node: dict, vm_name: str, image_name: str):
             raise RuntimeError("Copying the disk failed: " + copy.stderr.strip()[-300:])
         disk_gb = -(-json.loads(copy.stdout)["virtual-size"] // 1024 ** 3)
         meta = {"name": image_name, "base": base, "disk_gb": disk_gb, "source": vm_name, **stamp(job.get("by"))}
+        if job.get("tenant"):
+            meta["tenants"] = [job["tenant"]]          # a copy of this tenant's disk: for this tenant only
         node_run(node, ["sudo", "sh", "-c", f"cat > {shlex.quote(made_in)}/{image_name}.json"], input_text=json.dumps(meta) + "\n")
         _image_cache.pop(node["name"], None)
         log(f"Image '{image_name}' is ready.")
@@ -4082,9 +4217,9 @@ def create_image(node_name: str, vm_name: str, body: ImageCreate):
 
 
 @app.delete("/api/images/{node_name}/{image_name}")
-def delete_image(node_name: str, image_name: str):
+def delete_image(node_name: str, image_name: str, request: Request):
     node = get_node(node_name)
-    if not NAME_RE.match(image_name) or not any(i["label"] == image_name for i in custom_images(node, fresh=True)):
+    if not NAME_RE.match(image_name) or not any(i["label"] == image_name and image_visible(request.state.user, i) for i in custom_images(node, fresh=True)):
         raise HTTPException(404, "No such image.")
     image = next(i for i in custom_images(node) if i["label"] == image_name)
     target = image["path"]
@@ -4112,11 +4247,13 @@ class UploadSpec(BaseModel):
     storage: str = "default"
     url: Optional[str] = None          # fetch from this address ...
     file: Optional[str] = None         # ... or use this file that already lies in the storage
+    tenants: list = []                 # set by the portal from who adds it, never taken from the request
 
 
-def check_upload(node_name: str, spec: UploadSpec) -> tuple:
+def check_upload(node_name: str, spec: UploadSpec, user: dict) -> tuple:
     """Validates a new image and returns (node, folder its description goes into, base image)."""
     node = get_node(node_name)
+    spec.tenants = owner_tenants(user)
     if not NAME_RE.match(spec.name):
         raise HTTPException(400, "Image name: lowercase letters, digits and '-', at most 30 characters.")
     if spec.kind not in ("disk", "iso"):
@@ -4142,6 +4279,8 @@ def write_image_meta(node: dict, folder: str, spec: UploadSpec, base: dict, size
             "disk_gb": max(base["min_disk_gb"] if spec.kind == "iso" else 1, -(-virtual // 1024 ** 3)), **stamp()}
     if path:
         meta["path"] = path
+    if spec.tenants:
+        meta["tenants"] = list(spec.tenants)
     if spec.os_type:
         meta["os_type"] = spec.os_type
     saved = node_run(node, ["sudo", "sh", "-c", f"mkdir -p {shlex.quote(folder)} && cat > {shlex.quote(folder)}/{spec.name}.json"],
@@ -4198,16 +4337,20 @@ def fetch_upload(job: dict, node: dict, folder: str, spec: UploadSpec, base: dic
 
 
 @app.post("/api/uploads")
-def add_upload(body: UploadSpec, node: str):
+def add_upload(body: UploadSpec, node: str, request: Request):
     """Adds an image from a web address (a background job) or from a file already in the storage (at once)."""
-    target, folder, base = check_upload(node, body)
+    target, folder, base = check_upload(node, body, request.state.user)
     if body.file:
+        if not can(request.state.user, "infra.manage"):
+            raise HTTPException(403, "Only who manages the nodes can turn a file in the storage into an image.")
         root = storage_path(target, body.storage)
         path = f"{root}/{body.file}"
         if not SAFE_PATH_RE.match(path) or ".." in path or not path.endswith(IMAGE_FILE_TYPES):
             raise HTTPException(400, "This file cannot be used (unsupported name or type).")
         if (body.kind == "iso") != path.endswith(".iso"):
             raise HTTPException(400, "An .iso file is an ISO installer; other files are disk images.")
+        if re.search(r"-(seed|unattend)\.iso$", path):
+            raise HTTPException(409, "This is the setup disc of an instance (it can hold passwords) and cannot become an image.")
         if path in disk_owners(connect(target)) and body.kind == "disk":
             raise HTTPException(409, "This file is the disk of an instance and cannot become an image.")
         if any(i["path"] == path for i in custom_images(target)):
@@ -4218,14 +4361,21 @@ def add_upload(body: UploadSpec, node: str):
             raise HTTPException(404, "This file does not exist in the storage.")
         size, _newline, detail = info.stdout.partition("\n")
         facts = json.loads(detail)
-        if facts.get("backing-filename"):
-            raise HTTPException(409, "This disk depends on another file (it is an instance's disk) and cannot become an image.")
+        if body.kind == "disk" and (facts.get("format") not in ("raw", "qcow2") or linked_image(facts, path)):
+            raise HTTPException(409, "This disk depends on another file (it is an instance's disk) or has a format that cannot be used, "
+                                     "and cannot become an image.")
         write_image_meta(target, folder, body, base, int(size), int(facts.get("virtual-size", 0)), "file in storage", path)
         return {"ok": True}
     if not body.url or not URL_RE.match(body.url):
         raise HTTPException(400, "Give a web address starting with http:// or https://.")
+    try:
+        host = urllib.parse.urlsplit(body.url).hostname
+    except ValueError:
+        host = None
+    if blocked_host(host or ""):
+        raise HTTPException(400, "This address cannot be used: it points at the node itself or at a link-local address.")
     job = {"id": uuid.uuid4().hex[:12], "name": body.name, "node": node, "image": "image from " + body.url[:80],
-           "by": acting_user.get(), "status": "running", "log": [], "started": time.time(), "finished": None}
+           "by": acting_user.get(), "tenant": (body.tenants or [None])[0], "status": "running", "log": [], "started": time.time(), "finished": None}
     jobs[job["id"]] = job
     threading.Thread(target=fetch_upload, args=(job, target, folder, body, base), daemon=True).start()
     return job
@@ -4235,7 +4385,7 @@ def add_upload(body: UploadSpec, node: str):
 async def upload_file(request: Request, node: str, name: str, kind: str = "disk", base: str = "generic-linux", storage: str = "default", os_type: Optional[str] = None):
     """Receives a file from the browser and writes it straight into the storage on the node."""
     spec = UploadSpec(name=name, kind=kind, base=base, storage=storage, os_type=os_type)
-    target, folder, base_image = await run_in_threadpool(check_upload, node, spec)
+    target, folder, base_image = await run_in_threadpool(check_upload, node, spec, request.state.user)
     part = f"{folder}/{name}.part"
     command = f"mkdir -p {shlex.quote(folder)} && cat > {shlex.quote(part)}"
     argv = ["sudo", "sh", "-c", command]
