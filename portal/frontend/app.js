@@ -23,6 +23,7 @@ const defaultRules = (family) => [
   { type: family === 'windows' ? 'rdp' : 'ssh', port: '', source: '0.0.0.0/0' },
   { type: 'icmp', port: '', source: '0.0.0.0/0' },
 ];
+const defaultOutRules = () => [{ type: 'all', port: '', source: '0.0.0.0/0' }];      // outbound: everything, anywhere
 
 // What the signed-in user's role allows. The server enforces this; the page only hides what would be refused.
 const can = (permission) => !!state.me && state.me.permissions.includes(permission);
@@ -33,7 +34,7 @@ const ACT_PERMS = {
   'act-open': 'instances.modify', 'vol-remove': 'instances.modify', 'nic-remove': 'instances.modify',
   'fw-on': 'instances.modify', 'fw-save': 'instances.modify', 'fw-off': 'instances.modify',
   'pool-open': 'network.manage', 'pool-save': 'network.manage', 'pool-delete': 'network.manage',
-  'group-open': 'network.manage', 'group-save': 'network.manage', 'group-delete': 'network.manage',
+  'group-open': 'network.manage', 'group-save': 'network.manage', 'group-delete': 'network.manage', 'launch-group-edit': 'network.manage',
   'image-delete': 'images.manage',
   'add-node': 'infra.manage', 'remove-node': 'infra.manage', 'region-open': 'infra.manage', 'region-delete': 'infra.manage',
   'add-user': 'access.manage', 'edit-user': 'access.manage', 'delete-user': 'access.manage',
@@ -153,40 +154,46 @@ function syncInputs() {
   });
   if (store.form && $('#launch-root')) store.form.gpus = [...document.querySelectorAll('[data-gpu]:checked')].map((el) => el.dataset.gpu);
   if (store.form && $('#launch-root') && document.querySelector('[data-script]')) store.form.scripts = [...document.querySelectorAll('[data-script]:checked')].map((el) => el.dataset.script);
-  ['form', 'fw'].forEach((root) => {
-    const boxes = [...document.querySelectorAll(`[data-group="${root}"]`)];
-    if (store[root] && boxes.length) store[root].groups = boxes.filter((b) => b.checked).map((b) => b.value);
-  });
 }
 
-function groupPicker(root, selected) {
-  const groups = state.groups || [];
-  if (!groups.length) return '<p class="hint">No firewall groups exist yet. Create reusable ones on the Firewall groups page.</p>';
-  return groups.map((g) => `<div class="line-item"><label><input type="checkbox" data-group="${root}" value="${esc(g.name)}" ${selected.includes(g.name) ? 'checked' : ''}>
-    <span><strong>${esc(g.name)}</strong> <span class="muted">${esc(g.description)}</span></span></label></div>`).join('');
-}
-
-// What a firewall rule lets in, in words: used wherever a group's rules are shown for reading.
+// What a group's rules let in and out, in words: used wherever a group's rules are shown for reading.
 function groupRulesTable(rules) {
-  if (!rules.length) return '<p class="muted">This group has no rules: it lets nothing in.</p>';
   const ports = (r) => (r.protocol === 'icmp' ? 'ping' : !r.port_from ? 'all ports' : r.port_from === r.port_to ? String(r.port_from) : `${r.port_from}-${r.port_to}`);
-  return `<div class="table-wrap bordered"><table><thead><tr><th>Allows</th><th>Protocol</th><th>Port</th><th>From</th></tr></thead><tbody>
-    ${rules.map((r) => `<tr><td>${esc(r.description || r.protocol.toUpperCase())}</td><td>${esc(r.protocol.toUpperCase())}</td><td>${esc(ports(r))}</td>
-      <td class="mono">${r.source === '0.0.0.0/0' ? 'anywhere <span class="muted">(0.0.0.0/0)</span>' : esc(r.source)}</td></tr>`).join('')}</tbody></table></div>`;
+  const table = (direction) => {
+    const list = rules.filter((r) => (r.direction || 'in') === direction);
+    const inbound = direction === 'in';
+    return `<h4 class="fw-dir">${inbound ? 'Inbound rules' : 'Outbound rules'} <span class="muted">${inbound ? 'who may connect to the instance' : 'where the instance may connect to'}</span></h4>
+      ${list.length ? `<div class="table-wrap bordered"><table><thead><tr><th>Type</th><th>Protocol</th><th>Port range</th><th>${inbound ? 'Source' : 'Destination'}</th></tr></thead><tbody>
+      ${list.map((r) => `<tr><td>${esc(r.description || r.protocol.toUpperCase())}</td><td>${esc(r.protocol.toUpperCase())}</td><td>${esc(ports(r))}</td>
+        <td class="mono">${r.source === '0.0.0.0/0' ? 'anywhere <span class="muted">(0.0.0.0/0)</span>' : esc(r.source)}</td></tr>`).join('')}</tbody></table></div>`
+        : `<p class="muted">No ${inbound ? 'inbound' : 'outbound'} rules: all ${inbound ? 'inbound' : 'outbound'} traffic is blocked.</p>`}`;
+  };
+  return table('in') + table('out');
 }
-// The launch form: firewall groups are picked from a list; each picked group shows its rules, and a new group can be made on the spot.
+
+// The launch form: one firewall group, chosen from the list (its rules are shown, not changed here; an Edit button opens
+// the group itself), or a new group made on the spot with its own inbound and outbound rules.
 function launchGroupPicker(form) {
   const groups = state.groups || [];
-  form.groups = form.groups.filter((name) => groups.some((g) => g.name === name));
-  const rest = groups.filter((g) => !form.groups.includes(g.name));
-  return `<label class="field"><select data-grouppick aria-label="Firewall group">
-      <option value="">${form.groups.length ? 'Add another firewall group...' : groups.length ? 'Choose a firewall group...' : 'No firewall groups exist yet'}</option>
-      ${rest.map((g) => `<option value="${esc(g.name)}">${esc(g.name)}${g.description ? ' - ' + esc(g.description) : ''}</option>`).join('')}
-      ${can('network.manage') ? '<option value="__new__">Create a new firewall group...</option>' : ''}</select></label>
-    ${form.groups.map((name) => { const g = groups.find((x) => x.name === name); return `<div class="panel box" style="margin-bottom:10px">
-      <div class="box-head"><div><strong>${esc(g.name)}</strong> <span class="muted">${esc(g.description || '')}</span></div><button class="small" data-act="launch-group-remove" data-name="${esc(g.name)}">Remove</button></div>
-      ${groupRulesTable(g.rules || [])}</div>`; }).join('')}
-    ${!can('network.manage') && !groups.length ? '<p class="hint">An administrator creates firewall groups on the Firewall groups page.</p>' : ''}`;
+  const manage = can('network.manage');
+  if (form.group && form.group !== '__new__' && !groups.some((g) => g.name === form.group)) form.group = '';
+  const picked = groups.find((g) => g.name === form.group);
+  const newLabel = manage ? 'Create a new firewall group...' : 'Set rules for this instance only...';
+  return `<label class="field"><span>Firewall group</span><select data-bind="form.group" data-redraw aria-label="Firewall group">
+      <option value="" ${form.group ? '' : 'selected'}>${groups.length ? 'Choose a firewall group...' : 'No firewall groups exist yet'}</option>
+      ${groups.map((g) => `<option value="${esc(g.name)}" ${g.name === form.group ? 'selected' : ''}>${esc(g.name)}${g.description ? ' - ' + esc(g.description) : ''}</option>`).join('')}
+      <option value="__new__" ${form.group === '__new__' ? 'selected' : ''}>${newLabel}</option></select></label>
+    ${picked ? `<div class="panel box" style="margin-bottom:10px">
+        <div class="box-head"><div><strong>${esc(picked.name)}</strong> <span class="muted">${esc(picked.description || '')}</span></div>
+          ${manage ? `<button class="small" data-act="launch-group-edit" data-name="${esc(picked.name)}">Edit</button>` : ''}</div>
+        ${groupRulesTable(picked.rules || [])}</div>`
+      : form.group === '__new__' ? `<div class="panel box" style="margin-bottom:10px">
+        ${manage ? `<div class="row"><label class="field"><span>Group name</span><input data-bind="form.newGroup.name" value="${esc(form.newGroup.name)}" placeholder="web-servers" maxlength="30" autocomplete="off"></label>
+          <label class="field"><span>Description</span><input data-bind="form.newGroup.description" value="${esc(form.newGroup.description)}" autocomplete="off"></label></div>
+          <p class="hint" style="margin-top:0">The group is saved when the instance is launched, and can then be chosen for other instances too.</p>` : ''}
+        <h4 class="fw-dir">Inbound rules <span class="muted">who may connect to the instance</span></h4><div id="form-rules">${rulesEditor('form', 'rules', form.rules)}</div>
+        <h4 class="fw-dir">Outbound rules <span class="muted">where the instance may connect to</span></h4><div id="form-outRules">${rulesEditor('form', 'outRules', form.outRules)}</div></div>`
+      : `<p class="hint">${groups.length ? 'Choose the firewall group for this instance' : 'There is no firewall group yet'}${manage || !groups.length ? `, or ${manage ? 'create a new one' : 'set rules for this instance only'}` : ''}.</p>`}`;
 }
 
 // ---------------------------------------------------------------- sign in ---
@@ -652,26 +659,32 @@ function renderGroups() {
   const groups = state.groups;
   const describe = (rule) => (rule.protocol === 'icmp' ? 'Ping' : rule.protocol === 'all' ? 'All traffic'
     : `${rule.protocol.toUpperCase()} ${rule.port_from}${rule.port_to !== rule.port_from ? '-' + rule.port_to : ''}`) + (rule.source === '0.0.0.0/0' ? '' : ` from ${rule.source}`);
-  $('#view').innerHTML = `<p class="muted" style="margin-top:0">A firewall group is a named set of inbound rules you can apply to many instances. Changing a group updates every instance that uses it immediately.</p>
-    <div class="panel table-wrap"><table><thead><tr><th>Group</th><th>Allows inbound</th><th>Applied to</th><th></th></tr></thead>
-    <tbody>${!groups ? '<tr><td colspan="4" class="muted">Loading...</td></tr>' : groups.map((g) => `<tr>
+  const both = (rules, direction) => esc(rules.filter((r) => (r.direction || 'in') === direction).map(describe).join(', ') || 'Nothing')
+    .replace(/ from /g, direction === 'out' ? ' to ' : ' from ');
+  $('#view').innerHTML = `<p class="muted" style="margin-top:0">A firewall group is a named set of inbound and outbound rules you can apply to many instances. Changing a group updates every instance that uses it immediately.</p>
+    <div class="panel table-wrap"><table><thead><tr><th>Group</th><th>Allows inbound</th><th>Allows outbound</th><th>Applied to</th><th></th></tr></thead>
+    <tbody>${!groups ? '<tr><td colspan="5" class="muted">Loading...</td></tr>' : groups.map((g) => `<tr>
       <td><span class="name">${esc(g.name)}</span><br><span class="muted">${esc(g.description)}</span></td>
-      <td>${esc(g.rules.map(describe).join(', ') || 'Nothing')}</td>
+      <td>${both(g.rules, 'in')}</td><td>${both(g.rules, 'out')}</td>
       <td>${esc(g.used_by.map((u) => { const node = u.split(' @ ')[1]; return `${u} (${regionOf(node)})`; }).join(', ') || '-')}</td>
       <td class="actions"><button class="small" data-act="group-open" data-name="${esc(g.name)}">Edit</button>
         <button class="small danger" data-act="group-delete" data-name="${esc(g.name)}">Delete</button></td>
-    </tr>`).join('') || '<tr><td colspan="4" class="muted">No firewall groups yet.</td></tr>'}</tbody></table></div>`;
+    </tr>`).join('') || '<tr><td colspan="5" class="muted">No firewall groups yet.</td></tr>'}</tbody></table></div>`;
 }
 
 function showGroup(name) {
   const group = (state.groups || []).find((g) => g.name === name);
-  store.grp = group ? { name: group.name, description: group.description, rules: rulesFromApi(group.rules), isNew: false }
-                    : { name: '', description: '', rules: defaultRules('linux'), isNew: true };
+  store.grp = group ? { name: group.name, description: group.description, rules: rulesFromApi(group.rules, 'in'), outRules: rulesFromApi(group.rules, 'out'), isNew: false }
+                    : { name: '', description: '', rules: defaultRules('linux'), outRules: defaultOutRules(), isNew: true };
+  const users = group ? (group.used_by || []).length : 0;
   openDrawer(group ? `Firewall group ${name}` : 'Create firewall group', `
     <div class="row"><label class="field"><span>Name</span><input data-bind="grp.name" value="${esc(store.grp.name)}" placeholder="web-servers" maxlength="30" autocomplete="off" ${group ? 'disabled' : ''}></label>
       <label class="field"><span>Description</span><input data-bind="grp.description" value="${esc(store.grp.description)}" autocomplete="off"></label></div>
-    <h3>Inbound rules</h3>
-    <div id="grp-rules">${rulesEditor('grp', store.grp.rules)}</div>
+    ${users ? `<p class="hint">Saving changes the firewall of the ${users} instance${users === 1 ? '' : 's'} that use${users === 1 ? 's' : ''} this group at once.</p>` : ''}
+    <h3>Inbound rules <span class="muted">who may connect to the instance</span></h3>
+    <div id="grp-rules">${rulesEditor('grp', 'rules', store.grp.rules)}</div>
+    <h3>Outbound rules <span class="muted">where the instance may connect to</span></h3>
+    <div id="grp-outRules">${rulesEditor('grp', 'outRules', store.grp.outRules)}</div>
     <span class="error" id="grp-error" role="alert"></span>
     <div class="toolbar"><button class="primary" data-act="group-save">${group ? 'Save group' : 'Create group'}</button><button data-act="close">Cancel</button></div>`);
 }
@@ -1322,37 +1335,43 @@ function syncUserScope() {
 }
 
 // ------------------------------------------------------- firewall rules ---
-function rulesEditor(root, rules) {
+// key 'rules' holds the inbound rules, 'outRules' the outbound ones; extra: they are added to a firewall group's rules.
+function rulesEditor(root, key, rules, extra = false) {
+  const inbound = key === 'rules';
+  const word = inbound ? 'inbound' : 'outbound';
   const options = (selected) => Object.entries(RULE_TYPES).map(([id, t]) => `<option value="${id}" ${id === selected ? 'selected' : ''}>${t.label}</option>`).join('');
-  return `<div class="rule-row rule-head"><span>Type</span><span>Port range</span><span>Source</span><span></span></div>`
+  return `<div class="rule-row rule-head"><span>Type</span><span>Port range</span><span>${inbound ? 'Source' : 'Destination'}</span><span></span></div>`
     + (rules.map((rule, i) => {
       const type = RULE_TYPES[rule.type];
       const custom = rule.type === 'tcp' || rule.type === 'udp';
+      const label = `${inbound ? 'Inbound' : 'Outbound'} rule ${i + 1}`;
       return `<div class="rule-row">
-        <select data-bind="${root}.rules.${i}.type" data-rule-type="${root}" aria-label="Rule ${i + 1} type">${options(rule.type)}</select>
-        ${custom ? `<input data-bind="${root}.rules.${i}.port" value="${esc(rule.port)}" placeholder="8080 or 8000-8100" aria-label="Rule ${i + 1} port range">`
-                 : `<input value="${type.port || 'All'}" disabled aria-label="Rule ${i + 1} port range">`}
-        <input data-bind="${root}.rules.${i}.source" value="${esc(rule.source)}" placeholder="0.0.0.0/0" aria-label="Rule ${i + 1} source">
-        <button class="small" data-act="remove-rule" data-root="${root}" data-id="${i}">Remove</button>
+        <select data-bind="${root}.${key}.${i}.type" data-rule-type="${root}:${key}" aria-label="${label} type">${options(rule.type)}</select>
+        ${custom ? `<input data-bind="${root}.${key}.${i}.port" value="${esc(rule.port)}" placeholder="8080 or 8000-8100" aria-label="${label} port range">`
+                 : `<input value="${type.port || 'All'}" disabled aria-label="${label} port range">`}
+        <input data-bind="${root}.${key}.${i}.source" value="${esc(rule.source)}" placeholder="0.0.0.0/0" aria-label="${label} ${inbound ? 'source' : 'destination'}">
+        <button class="small" data-act="remove-rule" data-root="${root}" data-key="${key}" data-id="${i}">Remove</button>
       </div>`;
-    }).join('') || '<p class="hint">No rules: all inbound traffic is blocked.</p>')
-    + `<button class="small" data-act="add-rule" data-root="${root}">Add rule</button>
-       <p class="hint">Source is who may connect: 0.0.0.0/0 means anyone, 10.10.10.0/24 means that network only. Outbound traffic is always allowed.</p>`;
+    }).join('') || `<p class="hint">${extra ? `No extra ${word} rules.` : `No ${word} rules: all ${word} traffic is blocked.`}</p>`)
+    + `<button class="small" data-act="add-rule" data-root="${root}" data-key="${key}">Add ${word} rule</button>
+       <p class="hint">${inbound ? 'Source is who may connect: 0.0.0.0/0 means anyone, 10.10.10.0/24 means that network only.'
+                                 : 'Destination is where the instance may connect to: 0.0.0.0/0 means anywhere, 10.10.10.0/24 means that network only.'}
+         Replies to an allowed connection always pass.</p>`;
 }
 
-function redrawRules(root) {
-  const el = $({ form: '#f-rules', fw: '#fw-rules', grp: '#grp-rules' }[root]);
-  if (el) el.innerHTML = rulesEditor(root, store[root].rules);
+function redrawRules(root, key) {
+  const el = $(`#${root}-${key}`);
+  if (el) el.innerHTML = rulesEditor(root, key, store[root][key], root === 'fw' && !!store.fw.group);
   if (root === 'form') drawSummary();
 }
 
-function rulesToApi(rules) {
+function rulesToApi(rules, direction = 'in') {
   return rules.map((rule, i) => {
     const type = RULE_TYPES[rule.type];
-    const out = { protocol: type.protocol, source: (rule.source || '').trim() || '0.0.0.0/0', description: type.label };
+    const out = { direction, protocol: type.protocol, source: (rule.source || '').trim() || '0.0.0.0/0', description: type.label };
     if (type.protocol === 'tcp' || type.protocol === 'udp') {
       const match = /^\s*(\d+)\s*(?:-\s*(\d+))?\s*$/.exec(String(type.port || rule.port));
-      if (!match) throw new Error(`Firewall rule ${i + 1}: enter a port (8080) or a range (8000-8100).`);
+      if (!match) throw new Error(`${direction === 'in' ? 'Inbound' : 'Outbound'} firewall rule ${i + 1}: enter a port (8080) or a range (8000-8100).`);
       out.port_from = Number(match[1]);
       out.port_to = Number(match[2] || match[1]);
     }
@@ -1360,8 +1379,8 @@ function rulesToApi(rules) {
   });
 }
 
-function rulesFromApi(rules) {
-  return rules.map((rule) => {
+function rulesFromApi(rules, direction = 'in') {
+  return rules.filter((rule) => (rule.direction || 'in') === direction).map((rule) => {
     const single = rule.port_from && rule.port_from === rule.port_to;
     const known = Object.entries(RULE_TYPES).find(([, t]) => t.port && single && t.protocol === rule.protocol && t.port === rule.port_from);
     const port = rule.port_from ? (single ? String(rule.port_from) : `${rule.port_from}-${rule.port_to}`) : '';
@@ -1401,7 +1420,7 @@ async function openLaunch() {
     store.form = {
       name: '', node: online[0].name, os: image.os, image: image.id, type: 'kvm.medium', vcpus: 2, memory: 4, disk: 20,
       data: [], nics: [], gpus: [], keyName: '', pwlogin: false, users: [], storage: 'default', scripts: [], script: '', cleanDiscs: true,
-      firewall: true, rules: defaultRules(image.family), groups: [], directory: '',
+      firewall: true, group: '', newGroup: { name: '', description: '' }, madeGroup: '', rules: defaultRules(image.family), outRules: defaultOutRules(), directory: '',
       tenant: state.tenant || ((state.tenants || []).find((t) => t.name === 'default') || (state.tenants || [])[0] || { name: 'default' }).name,
     };
     await loadLaunchNets();
@@ -1550,8 +1569,7 @@ function drawLaunch() {
         <button class="small" data-act="add-nic">Add network interface</button>
         <h3>Firewall (security group)</h3>
         <div class="line-item"><label><input type="checkbox" data-bind="form.firewall" data-redraw ${form.firewall ? 'checked' : ''}> Protect this instance with a firewall</label></div>
-        ${form.firewall ? `<p class="hint">Firewall groups to apply</p>${launchGroupPicker(form)}
-          <p class="hint">Rules for this instance only</p><div id="f-rules">${rulesEditor('form', form.rules)}</div>` : '<p class="hint">Off: all inbound traffic reaches the instance.</p>'}`)}
+        ${form.firewall ? launchGroupPicker(form) : '<p class="hint">Off: all inbound and outbound traffic reaches the instance.</p>'}`)}
 
       ${section(iso ? 6 : 7, 'Configure storage', '', `<div class="row"><label class="field"><span>Storage</span><select data-bind="form.storage">${((state.storage || {})[form.node] || [{ name: 'default', path: '', free_gb: 0, active: true }]).filter((p) => p.active && !p.hidden).map((p) => `<option value="${esc(p.name)}" ${p.name === form.storage ? 'selected' : ''}>${esc(p.name)}${p.path ? ` (${esc(p.path)}, ${p.free_gb} GB free)` : ''}</option>`).join('')}</select>
           <div class="hint">Where on ${esc(form.node)} the disks of this instance are kept.</div></label><div></div></div>
@@ -1585,7 +1603,9 @@ function drawSummary() {
       <dt>Type</dt><dd>${esc(size.id)}<br><span class="muted">${size.vcpus} vCPU, ${size.memory} GB</span></dd>
       <dt>Storage</dt><dd>${form.disk} GB root${volumes ? ' + ' + volumes : ''}</dd>
       <dt>Network</dt><dd>${esc(form.nics.map((n) => n.network).join(', ') || 'none')}</dd>
-      <dt>Firewall</dt><dd>${form.firewall ? `${form.rules.length} inbound rule${form.rules.length === 1 ? '' : 's'}${form.groups.length ? ' + ' + esc(form.groups.join(', ')) : ''}` : 'off'}</dd>
+      <dt>Firewall</dt><dd>${!form.firewall ? 'off' : form.group === '__new__'
+        ? `${can('network.manage') ? `New group ${esc(form.newGroup.name.trim()) || '<span class="muted">(no name yet)</span>'}<br>` : ''}<span class="muted">${form.rules.length} inbound, ${form.outRules.length} outbound rule${form.outRules.length === 1 ? '' : 's'}</span>`
+        : form.group ? `Group ${esc(form.group)}` : '<span class="muted">no group chosen</span>'}</dd>
       <dt>Users</dt><dd>${launchDirectory() ? `Active Directory<br><span class="muted">${esc(launchDirectory().domain)}</span>` : esc([image.login, ...form.users.map((u) => u.username.trim()).filter(Boolean)].join(', '))}</dd>
       <dt>GPU</dt><dd>${form.gpus.length || 'none'}</dd>
       <dt>Node</dt><dd>${esc(form.node)}</dd>
@@ -1606,11 +1626,27 @@ async function submitLaunch(button) {
   const fail = (message) => { $('#f-error').textContent = message; };
   const dhcp = new Set(activeNets().filter((n) => n.dhcp).map((n) => n.name));
   let firewall = null;
-  try { if (form.firewall) firewall = rulesToApi(form.rules); } catch (err) { fail(err.message); return; }
+  let groups = [];
+  let newGroup = null;
+  if (form.firewall) {
+    if (!form.group) { fail('Choose a firewall group, or create a new one.'); return; }
+    try {
+      const rules = form.group === '__new__' ? [...rulesToApi(form.rules, 'in'), ...rulesToApi(form.outRules, 'out')] : [];
+      if (form.group !== '__new__') { firewall = []; groups = [form.group]; }
+      else if (!can('network.manage')) firewall = rules;             // rules for this instance only
+      else {
+        const name = form.newGroup.name.trim();
+        if (!/^[a-z0-9][a-z0-9-]{0,29}$/.test(name)) throw new Error('Firewall group name: lowercase letters, digits and \'-\', at most 30 characters.');
+        if (name !== form.madeGroup && (state.groups || []).some((g) => g.name === name)) throw new Error(`A firewall group named "${name}" already exists: choose it from the list, or pick another name.`);
+        newGroup = { name, body: { description: form.newGroup.description, rules } };
+        firewall = []; groups = [name];
+      }
+    } catch (err) { fail(err.message); return; }
+  }
   if (!form.nics.length) { fail('Add at least one network interface.'); return; }
   const body = {
     node: form.node, tenant: form.tenant, name: form.name.trim(), image: form.image, vcpus: size.vcpus, memory_mb: Math.round(size.memory * 1024),
-    disk_gb: form.disk, data_disks: form.data.map((d) => d.size), gpus: form.gpus, firewall, firewall_groups: form.firewall ? form.groups : [],
+    disk_gb: form.disk, data_disks: form.data.map((d) => d.size), gpus: form.gpus, firewall, firewall_groups: groups,
     networks: form.nics.map((nic) => {
       if (dhcp.has(nic.network)) return { network: nic.network };
       if (nic.mode === 'auto' && poolFor(form.node, nic.network)) return { network: nic.network, auto: true };
@@ -1626,6 +1662,11 @@ async function submitLaunch(button) {
   };
   button.disabled = true;
   try {
+    if (newGroup) {               // saved first, so the instance can use it; a retry after a failed launch saves it again
+      await api('/firewall-groups/' + encodeURIComponent(newGroup.name), { method: 'PUT', body: newGroup.body });
+      form.madeGroup = newGroup.name;
+      await loadGroups();
+    }
     await api('/vms', { method: 'POST', body });
     store.form = null;
     toast(`Creating ${body.name}...`);
@@ -1938,7 +1979,7 @@ async function reopenDetail(node, name) {
 async function loadFirewall(vm) {
   try {
     const [fw] = await Promise.all([api(`/vms/${encodeURIComponent(vm.node)}/${encodeURIComponent(vm.name)}/firewall`), loadGroups()]);
-    store.fw = { node: vm.node, name: vm.name, family: vm.family, enabled: fw.enabled, rules: rulesFromApi(fw.rules), groups: fw.groups || [] };
+    store.fw = { node: vm.node, name: vm.name, family: vm.family, enabled: fw.enabled, rules: rulesFromApi(fw.rules, 'in'), outRules: rulesFromApi(fw.rules, 'out'), group: (fw.groups || [])[0] || '' };
     drawFirewall();
   } catch (err) { if ($('#fw-block')) $('#fw-block').innerHTML = `<p class="error">${esc(err.message)}</p>`; }
 }
@@ -1946,12 +1987,19 @@ async function loadFirewall(vm) {
 function drawFirewall() {
   const fw = store.fw;
   if (!fw || !$('#fw-block')) return;
+  const groups = state.groups || [];
+  const picked = groups.find((g) => g.name === fw.group);
   $('#fw-block').innerHTML = fw.enabled
-    ? `<p class="hint">Firewall groups applied</p>${groupPicker('fw', fw.groups)}
-       <p class="hint">Rules for this instance only</p><div id="fw-rules">${rulesEditor('fw', fw.rules)}</div>
+    ? `<label class="field"><span>Firewall group</span><select data-bind="fw.group" data-fwgroup aria-label="Firewall group">
+         <option value="" ${fw.group ? '' : 'selected'}>No group</option>
+         ${groups.map((g) => `<option value="${esc(g.name)}" ${g.name === fw.group ? 'selected' : ''}>${esc(g.name)}${g.description ? ' - ' + esc(g.description) : ''}</option>`).join('')}</select></label>
+       ${picked ? `<div class="panel box" style="margin-bottom:10px">${groupRulesTable(picked.rules || [])}</div>` : ''}
+       <p class="hint">${picked ? 'Rules for this instance only, added to those of the group' : 'Rules for this instance'}</p>
+       <h4 class="fw-dir">Inbound rules <span class="muted">who may connect to the instance</span></h4><div id="fw-rules">${rulesEditor('fw', 'rules', fw.rules, !!picked)}</div>
+       <h4 class="fw-dir">Outbound rules <span class="muted">where the instance may connect to</span></h4><div id="fw-outRules">${rulesEditor('fw', 'outRules', fw.outRules, !!picked)}</div>
        <div class="toolbar"><button class="primary" data-act="fw-save">Save rules</button><button class="danger" data-act="fw-off">Turn firewall off</button></div>
        <span class="error" id="fw-error" role="alert"></span>`
-    : `<p class="muted">Off: all inbound traffic reaches this instance.</p><button data-act="fw-on">Set up firewall</button>`;
+    : `<p class="muted">Off: all inbound and outbound traffic reaches this instance.</p><button data-act="fw-on">Set up firewall</button>`;
 }
 
 function showUserForm(mode) {
@@ -2230,8 +2278,8 @@ document.addEventListener('click', async (event) => {
       drawLaunch(); break;
     }
     case 'remove-nic': syncInputs(); form.nics.splice(Number(id), 1); drawLaunch(); break;
-    case 'add-rule': syncInputs(); store[root].rules.push({ type: 'tcp', port: '', source: '0.0.0.0/0' }); redrawRules(root); break;
-    case 'remove-rule': syncInputs(); store[root].rules.splice(Number(id), 1); redrawRules(root); break;
+    case 'add-rule': syncInputs(); store[root][el.dataset.key].push({ type: 'tcp', port: '', source: '0.0.0.0/0' }); redrawRules(root, el.dataset.key); break;
+    case 'remove-rule': syncInputs(); store[root][el.dataset.key].splice(Number(id), 1); redrawRules(root, el.dataset.key); break;
     case 'submit-launch': submitLaunch(el); break;
     case 'act-open': {
       const vm = selVm();
@@ -2251,17 +2299,17 @@ document.addEventListener('click', async (event) => {
       } catch (err) { toast(err.message, true); }
       break;
     }
-    case 'fw-on': store.fw.enabled = true; store.fw.rules = defaultRules(store.fw.family); drawFirewall(); break;
+    case 'fw-on': store.fw.enabled = true; store.fw.rules = defaultRules(store.fw.family); store.fw.outRules = defaultOutRules(); drawFirewall(); break;
     case 'fw-save':
       syncInputs();
       try {
-        await api(fwPath(), { method: 'PUT', body: { rules: rulesToApi(store.fw.rules), groups: store.fw.groups } });
+        await api(fwPath(), { method: 'PUT', body: { rules: [...rulesToApi(store.fw.rules, 'in'), ...rulesToApi(store.fw.outRules, 'out')], groups: store.fw.group ? [store.fw.group] : [] } });
         toast('Firewall rules saved.');
         refresh();
       } catch (err) { $('#fw-error').textContent = err.message; }
       break;
     case 'fw-off':
-      if (!confirm(`Turn the firewall off for "${store.fw.name}"? All inbound traffic will reach it.`)) break;
+      if (!confirm(`Turn the firewall off for "${store.fw.name}"? All inbound and outbound traffic will pass.`)) break;
       try { await api(fwPath(), { method: 'DELETE' }); store.fw.enabled = false; store.fw.rules = []; drawFirewall(); toast('Firewall turned off.'); refresh(); } catch (err) { toast(err.message, true); }
       break;
     case 'add-node': showAddNode(); break;
@@ -2290,10 +2338,10 @@ document.addEventListener('click', async (event) => {
       syncInputs();
       const g = store.grp;
       try {
-        await api('/firewall-groups/' + encodeURIComponent(g.name.trim()), { method: 'PUT', body: { description: g.description, rules: rulesToApi(g.rules) } });
+        await api('/firewall-groups/' + encodeURIComponent(g.name.trim()), { method: 'PUT', body: { description: g.description, rules: [...rulesToApi(g.rules, 'in'), ...rulesToApi(g.outRules, 'out')] } });
         toast('Firewall group saved.'); closeDrawer(); await loadGroups();
-        if (store.grpTarget === 'launch' && store.form && $('#launch-root')) {         // made from the launch form: select it there
-          if (!store.form.groups.includes(g.name.trim())) store.form.groups.push(g.name.trim());
+        if (store.grpTarget === 'launch' && store.form && $('#launch-root')) {         // edited from the launch form: back there, still chosen
+          store.form.group = g.name.trim();
           store.grpTarget = null;
           drawLaunch();
         } else render();
@@ -2318,7 +2366,7 @@ document.addEventListener('click', async (event) => {
       if (!confirm(`Delete the Active Directory domain "${name}" from the portal? Instances that already joined stay in the domain; new instances can no longer choose it.`)) break;
       try { await api('/directories/' + encodeURIComponent(name), { method: 'DELETE' }); toast('Active Directory domain deleted.'); await loadDirectories(); render(); } catch (err) { toast(err.message, true); }
       break;
-    case 'launch-group-remove': syncInputs(); form.groups = form.groups.filter((g) => g !== name); drawLaunch(); break;
+    case 'launch-group-edit': syncInputs(); store.grpTarget = 'launch'; await loadGroups(); showGroup(name); break;
     case 'group-delete':
       if (!confirm(`Delete firewall group "${name}"?`)) break;
       try { await api('/firewall-groups/' + encodeURIComponent(name), { method: 'DELETE' }); toast('Firewall group deleted.'); await loadGroups(); render(); } catch (err) { toast(err.message, true); }
@@ -2534,15 +2582,7 @@ document.addEventListener('change', async (event) => {
   if (el.dataset.imgRedraw !== undefined) { syncInputs(); if (el.dataset.imgRedraw === 'node') { await loadStorage(store.img.node); store.img.storage = 'default'; } drawImageForm(); return; }
   if (el.dataset.netMode !== undefined) { syncInputs(); store.net.mode = el.value; drawNetworkForm(); return; }
   if (el.dataset.keyMode !== undefined) { syncInputs(); store.key.mode = el.value; drawKeyForm(); return; }
-  if (el.dataset.grouppick !== undefined && store.form) {                // a firewall group picked on the launch form
-    const picked = el.value;
-    el.value = '';
-    syncInputs();
-    if (picked === '__new__') { store.grpTarget = 'launch'; showGroup(''); return; }      // keep everything typed so far, then ask for the new group
-    if (picked && !store.form.groups.includes(picked)) store.form.groups.push(picked);
-    drawLaunch();
-    return;
-  }
+  if (el.dataset.fwgroup !== undefined && store.fw) { syncInputs(); drawFirewall(); return; }      // another group on an instance's Security tab
   if (el.dataset.keypick !== undefined && el.value === '__new__') {      // keep everything typed so far, then ask for the new key
     el.value = '';
     syncInputs();
@@ -2564,7 +2604,7 @@ document.addEventListener('change', async (event) => {
     refresh();
     return;
   }
-  if (el.dataset.ruleType) { syncInputs(); redrawRules(el.dataset.ruleType); return; }
+  if (el.dataset.ruleType) { syncInputs(); redrawRules(...el.dataset.ruleType.split(':')); return; }
   if (!store.form || !$('#launch-root') || !el.closest('#launch-root')) return;
   if (el.id === 'f-node') {
     syncInputs();

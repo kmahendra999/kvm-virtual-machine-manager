@@ -40,6 +40,12 @@ from starlette.concurrency import run_in_threadpool
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("PORTAL_DATA", Path.home() / ".kvm-portal"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+for _kept in DATA_DIR.iterdir():               # files written before they were made private to the portal
+    try:
+        if _kept.is_file():
+            _kept.chmod(0o600)
+    except OSError:
+        pass
 NODES_FILE = DATA_DIR / "nodes.json"
 REMOTE_ONLY = os.environ.get("PORTAL_REMOTE_ONLY") == "1"
 PROVISION_SCRIPT = ROOT / "node" / "provision-vm.sh"
@@ -79,7 +85,7 @@ STATES = {0: "unknown", 1: "running", 2: "blocked", 3: "paused", 4: "stopping",
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,29}$")
 NET_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
 CIDR_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}/\d{1,2}$")
-HOST_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
+HOST_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,79}$")      # never starts with '-': it becomes an argument of ssh
 OSINFO_NS = "{http://libosinfo.org/xmlns/libvirt/domain/1.0}"
 
 libvirt.registerErrorHandler(lambda *_: None, None)   # keep libvirt errors out of stderr
@@ -1178,15 +1184,20 @@ def delete_pool(region: str, network: str):
 
 
 # --------------------------------------------------------------- firewall ---
-# Each VM can have a libvirt network filter "portal-<vm>" on all its interfaces:
-# everything outbound is allowed (and its replies), inbound only what the rules
-# list. The filter itself is the stored form of the rules.
+# Each VM can have a libvirt network filter "portal-<vm>" on all its interfaces. Rules are inbound (who may
+# connect to the instance) or outbound (where the instance may connect to); replies to an allowed connection
+# always pass, everything else is dropped in both directions. The filter itself is the stored form of the rules.
+# Filters made before outbound rules existed carry one "everything out" rule instead, and still work as before.
 FW_PROTOCOLS = ("tcp", "udp", "icmp", "all")
+FW_DIRECTIONS = ("in", "out")
+DEFAULT_OUTBOUND = [{"direction": "out", "protocol": "all", "port_from": None, "port_to": None, "source": "0.0.0.0/0",
+                     "description": "All traffic"}]
 FW_RULE_PRIORITY, FW_MAX_RULES = 200, 50
 COMMENT_RE = re.compile(r"[^A-Za-z0-9 _.,/()-]")
 
 
 class FwRule(BaseModel):
+    direction: str = "in"                  # in: source = who may connect; out: source = where the instance may connect to
     protocol: str
     port_from: Optional[int] = None
     port_to: Optional[int] = None
@@ -1196,7 +1207,7 @@ class FwRule(BaseModel):
 
 class Firewall(BaseModel):
     rules: List[FwRule] = []
-    groups: List[str] = []
+    groups: List[str] = []                 # at most one firewall group per instance
 
 
 class FirewallGroup(BaseModel):
@@ -1212,19 +1223,30 @@ def filter_name(vm_name: str) -> str:
 
 
 def rule_dict(rule) -> dict:
-    return rule if isinstance(rule, dict) else {"protocol": rule.protocol, "port_from": rule.port_from,
-                                                "port_to": rule.port_to, "source": rule.source,
-                                                "description": rule.description}
+    if isinstance(rule, dict):
+        return dict(rule, direction=rule.get("direction") or "in")
+    return {"direction": rule.direction, "protocol": rule.protocol, "port_from": rule.port_from,
+            "port_to": rule.port_to, "source": rule.source, "description": rule.description}
+
+
+def group_rules(group: dict) -> list:
+    """A stored group's rules, inbound and outbound. A group saved before outbound rules existed lets everything out."""
+    rules = [rule_dict(r) for r in group.get("rules", [])]
+    if not group.get("outbound_set"):
+        rules += [dict(r) for r in DEFAULT_OUTBOUND]
+    return rules
 
 
 def check_rules(rules: List[FwRule]):
     if len(rules) > FW_MAX_RULES:
         raise HTTPException(400, f"At most {FW_MAX_RULES} firewall rules.")
     for rule in rules:
+        if rule.direction not in FW_DIRECTIONS:
+            raise HTTPException(400, "Firewall rule direction must be in (inbound) or out (outbound).")
         if rule.protocol not in FW_PROTOCOLS:
             raise HTTPException(400, "Firewall protocol must be tcp, udp, icmp or all.")
         if not CIDR_RE.match(rule.source) or int(rule.source.split("/")[1]) > 32:
-            raise HTTPException(400, f"Firewall source '{rule.source}' must look like 10.10.10.0/24 (0.0.0.0/0 = anywhere).")
+            raise HTTPException(400, f"Firewall {'source' if rule.direction == 'in' else 'destination'} '{rule.source}' must look like 10.10.10.0/24 (0.0.0.0/0 = anywhere).")
         if rule.protocol in ("tcp", "udp"):
             first, last = rule.port_from, rule.port_to or rule.port_from
             if first is None or not (1 <= first <= last <= 65535):
@@ -1244,21 +1266,23 @@ def build_filter_xml(name: str, rules: list, uuid_text: Optional[str] = None, gr
         ET.SubElement(rule, protocol, {k: str(v) for k, v in attrs.items()})
 
     if not group_only:
-        add("accept", "out", 100, "all")                                     # outbound + its replies
         add("accept", "in", 150, "udp", srcportstart=67, srcportend=67, dstportstart=68, dstportend=68)   # DHCP answers
+        add("accept", "out", 150, "udp", srcportstart=68, srcportend=68, dstportstart=67, dstportend=67)  # DHCP requests
         for group in groups or []:
             ET.SubElement(root, "filterref", filter=GROUP_PREFIX + group)
     for index, rule in enumerate(rule_dict(r) for r in rules):
         address, prefix = rule["source"].split("/")
-        attrs = {"srcipaddr": address, "srcipmask": prefix}
+        side = "src" if rule["direction"] == "in" else "dst"             # the other end: who connects in, or where it goes out to
+        attrs = {f"{side}ipaddr": address, f"{side}ipmask": prefix}
         if rule["protocol"] in ("tcp", "udp"):
             attrs.update(dstportstart=rule["port_from"], dstportend=rule["port_to"] or rule["port_from"])
         comment = COMMENT_RE.sub("", rule.get("description") or "")[:60]
         if comment:
             attrs["comment"] = comment
-        add("accept", "in", FW_RULE_PRIORITY + index, rule["protocol"], **attrs)
+        add("accept", rule["direction"], FW_RULE_PRIORITY + index, rule["protocol"], **attrs)
     if not group_only:
         add("drop", "in", 1000, "all")
+        add("drop", "out", 1000, "all")
     return ET.tostring(root, encoding="unicode")
 
 
@@ -1270,14 +1294,18 @@ def filter_groups(xml: str) -> list:
 def parse_filter_xml(xml: str) -> list:
     rules = []
     for rule in ET.fromstring(xml).findall("rule"):
-        if rule.get("direction") != "in" or rule.get("action") != "accept" \
+        direction = rule.get("direction")
+        if direction == "out" and rule.get("action") == "accept" and rule.get("priority") == "100":
+            rules += [dict(r) for r in DEFAULT_OUTBOUND]       # a filter from before outbound rules: everything goes out
+            continue
+        if direction not in FW_DIRECTIONS or rule.get("action") != "accept" \
                 or not FW_RULE_PRIORITY <= int(rule.get("priority", "0")) < 1000 or not len(rule):
             continue
-        proto = rule[0]
+        proto, side = rule[0], "src" if direction == "in" else "dst"
         first, last = proto.get("dstportstart"), proto.get("dstportend")
-        rules.append({"protocol": proto.tag, "port_from": int(first) if first else None,
+        rules.append({"direction": direction, "protocol": proto.tag, "port_from": int(first) if first else None,
                       "port_to": int(last) if last else None,
-                      "source": f"{proto.get('srcipaddr', '0.0.0.0')}/{proto.get('srcipmask', '0')}",
+                      "source": f"{proto.get(side + 'ipaddr', '0.0.0.0')}/{proto.get(side + 'ipmask', '0')}",
                       "description": proto.get("comment", "")})
     return rules
 
@@ -1299,7 +1327,7 @@ def define_filter(conn, vm_name: str, rules: list, groups: Optional[list] = None
     for group in groups or []:
         if group not in stored:
             raise HTTPException(400, f"Unknown firewall group '{group}'.")
-        define_group(conn, group, stored[group]["rules"])       # make sure this node has the group
+        define_group(conn, group, group_rules(stored[group]))   # make sure this node has the group
     name = filter_name(vm_name)
     conn.nwfilterDefineXML(build_filter_xml(name, rules, filter_uuid(conn, name), groups))   # live VMs pick it up at once
 
@@ -1349,8 +1377,10 @@ def get_firewall(node_name: str, vm_name: str):
 
 @app.put("/api/vms/{node_name}/{vm_name}/firewall")
 def put_firewall(node_name: str, vm_name: str, body: Firewall):
-    node, dom = lookup(node_name, vm_name)
+    if len(body.groups) > 1:
+        raise HTTPException(400, "Choose one firewall group.")
     check_rules(body.rules)
+    node, dom = lookup(node_name, vm_name)
     conn = connect(node)
     try:
         define_filter(conn, vm_name, body.rules, body.groups)
@@ -1394,7 +1424,7 @@ def group_users() -> dict:
 @app.get("/api/firewall-groups")
 def list_groups(request: Request):
     users = group_users() if can(request.state.user, "network.manage") else {}
-    return [{"name": name, "description": group.get("description", ""), "rules": group["rules"],
+    return [{"name": name, "description": group.get("description", ""), "rules": group_rules(group),
              "created": group.get("created"), "created_by": group.get("created_by"),
              "used_by": sorted(users.get(name, []))}
             for name, group in sorted(load_json(GROUPS_FILE, {}).items())]
@@ -1409,7 +1439,7 @@ def save_group(name: str, body: FirewallGroup):
     with _data_lock:
         groups = load_json(GROUPS_FILE, {})
         made = {key: groups[name][key] for key in ("created", "created_by") if key in groups.get(name, {})} or stamp()
-        groups[name] = {"description": body.description.strip()[:120], "rules": rules, **made}
+        groups[name] = {"description": body.description.strip()[:120], "rules": rules, "outbound_set": True, **made}
         save_json(GROUPS_FILE, groups)
     for node in load_nodes():           # nodes that already use the group get the new rules at once
         try:
@@ -1619,7 +1649,7 @@ def vm_info(node_name: str, dom) -> dict:
 @app.get("/api/vms")
 def list_vms(request: Request, fresh: bool = False):
     user = request.state.user
-    if fresh:                              # the Refresh button: ask the nodes now
+    if fresh and time.time() - _seen["vms"][0] > FRESH_SECONDS:      # the Refresh button: ask the nodes now
         forget_seen()
     vms = [vm for vm in all_vms() if visible(user, vm["region"], vm["tenant"])]
     if not can(user, "infra.manage"):              # where things lie on a node is shown only to those who manage it
@@ -1633,6 +1663,8 @@ def list_vms(request: Request, fresh: bool = False):
 # The portal asks the nodes only when someone is looking, and several questions within a few seconds share one
 # answer: nothing runs on the nodes or inside instances on the portal's behalf between requests.
 CACHE_SECONDS = 8
+FRESH_SECONDS = 2                          # a Refresh is answered from an answer this young: nobody can keep the nodes busy with it
+_seen_lock = threading.Lock()
 _seen = {"vms": (0.0, None), "nodes": (0.0, None)}
 
 
@@ -1641,10 +1673,11 @@ def forget_seen():
 
 
 def all_vms() -> list:
-    at, kept = _seen["vms"]
-    if kept is None or time.time() - at > CACHE_SECONDS:
-        kept = query_vms()
-        _seen["vms"] = (time.time(), kept)
+    with _seen_lock:                       # many looks at the same moment share one question to the nodes
+        at, kept = _seen["vms"]
+        if kept is None or time.time() - at > CACHE_SECONDS:
+            kept = query_vms()
+            _seen["vms"] = (time.time(), kept)
     return copy.deepcopy(kept)
 
 
@@ -2534,7 +2567,7 @@ jobs: dict = {}
 
 def check_ssh_key(key: Optional[str]) -> str:
     key = (key or "").strip()
-    if key and ("\n" in key or not key.startswith(("ssh-", "ecdsa-", "sk-"))):
+    if key and (re.search(r"[\x00-\x1f\x7f]", key) or not key.startswith(("ssh-", "ecdsa-", "sk-"))):
         raise HTTPException(400, "SSH key must be a single public key line (ssh-ed25519 ..., ssh-rsa ...).")
     return key
 
@@ -2663,7 +2696,7 @@ def migrate_vm(job: dict, source: dict, target: dict, vm_name: str, target_dir: 
         for name in sorted({ref.get("filter") for ref in root.findall("devices/interface/filterref")}):     # once per filter, however many interfaces use it
             xml = src.nwfilterLookupByName(name).XMLDesc(0)
             for group in filter_groups(xml):
-                define_group(dst, group, (load_json(GROUPS_FILE, {}).get(group) or {}).get("rules", []))
+                define_group(dst, group, group_rules(load_json(GROUPS_FILE, {}).get(group) or {"outbound_set": True}))
             known = filter_uuid(dst, name)             # a filter of that name already on the target is replaced, keeping its identity there
             dst.nwfilterDefineXML(re.sub(r"<uuid>.*?</uuid>", f"<uuid>{known}</uuid>" if known else "", xml))
         node_run(target, ["sudo", "mkdir", "-p", target_dir])
@@ -2943,6 +2976,8 @@ def launch(body: VMCreate, request: Request):
         secrets_env["STARTUP_SCRIPT_B64"] = base64.b64encode(first_start.encode()).decode()
     if body.firewall is not None:
         check_rules(body.firewall)
+    if len(body.firewall_groups) > 1:
+        raise HTTPException(400, "Choose one firewall group.")
     try:
         connect(node).lookupByName(body.name)
         raise HTTPException(409, f"A VM named '{body.name}' already exists on {body.node}.")
@@ -3663,7 +3698,7 @@ def remove_network(node_name: str, name: str):
 # A storage is a folder on a node (for example /pool-nvme1) known to libvirt as a
 # directory pool. Instance disks, uploaded images and ISOs live in storages.
 SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9_.+-]+(/[A-Za-z0-9_.+-]+)*$")
-POOL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
+POOL_NAME_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
 IMAGE_FILE_TYPES = (".iso", ".qcow2", ".img", ".raw")
 
 
@@ -4302,6 +4337,48 @@ def finish_upload(node: dict, folder: str, spec: UploadSpec, base: dict, source:
     return write_image_meta(node, folder, spec, base, int(words[1]), int(words[2]), source)
 
 
+# Runs on the node: downloads a web address into a file. Every connection it opens, also after a redirect and
+# whatever a name resolves to at that moment, is refused when it would go to the node itself or to a link-local
+# address (where cloud metadata services listen).
+FETCH_FILE = r'''
+import ipaddress, os, socket, sys, urllib.error, urllib.parse, urllib.request
+folder, part, url = sys.argv[1:4]
+lookup = socket.getaddrinfo
+
+def checked(host, *args, **kwargs):
+    found = lookup(host, *args, **kwargs)
+    for item in found:
+        ip = ipaddress.ip_address(str(item[4][0]).split("%")[0])
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+            raise OSError("%s leads to the node itself or to a link-local address, which is not allowed" % host)
+    return found
+
+socket.getaddrinfo = checked
+
+class Redirects(urllib.request.HTTPRedirectHandler):
+    max_redirections = 8
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme not in ("http", "https"):
+            raise urllib.error.URLError("redirected to an address that is not http or https")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+try:
+    os.makedirs(folder, exist_ok=True)
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (image download)", "Accept": "*/*"})
+    with urllib.request.build_opener(Redirects).open(request, timeout=60) as answer, open(part, "wb") as out:
+        while True:
+            block = answer.read(1 << 20)
+            if not block:
+                break
+            out.write(block)
+except Exception as exc:
+    reason = getattr(exc, "reason", None) or exc
+    sys.stderr.write(" ".join(str(reason).split())[:280] + "\n")
+    sys.exit(1)
+'''
+
+
 def fetch_upload(job: dict, node: dict, folder: str, spec: UploadSpec, base: dict):
     """Background job: download an image or ISO on the node itself, then register it."""
     acting_user.set(job.get("by") or "")           # this runs in its own thread: carry over who asked for it
@@ -4318,8 +4395,7 @@ def fetch_upload(job: dict, node: dict, folder: str, spec: UploadSpec, base: dic
     try:
         watcher = threading.Thread(target=progress, daemon=True)
         watcher.start()
-        got = node_run(node, ["sudo", "sh", "-c", f"mkdir -p {shlex.quote(folder)} && wget -nv --tries=2 --timeout=60 "
-                              f"-O {shlex.quote(part)} {shlex.quote(spec.url)}"], timeout=6 * 3600)
+        got = node_run(node, ["sudo", "python3", "-", folder, part, spec.url], input_text=FETCH_FILE, timeout=6 * 3600)
         stop.set()
         watcher.join(timeout=15)
         if got.returncode != 0:
@@ -4538,7 +4614,8 @@ def scan_vm(node: dict, dom) -> list:
     family = vm_family(dom)
     firewall = get_firewall(node["name"], name)
     groups = load_json(GROUPS_FILE, {})
-    rules = list(firewall["rules"]) + [r for g in firewall["groups"] for r in (groups.get(g) or {}).get("rules", [])]
+    rules = [r for r in list(firewall["rules"]) + [r for g in firewall["groups"] for r in group_rules(groups.get(g) or {"outbound_set": True})]
+             if r.get("direction", "in") == "in"]
     if not firewall["enabled"]:
         add("medium", "No portal firewall on this instance", "All inbound traffic reaches the instance.", "Set up the firewall on the instance's Security tab.")
     for rule in rules:
@@ -4751,6 +4828,11 @@ def console_kind(node_name: str, vm_name: str):
 
 @app.websocket("/api/console/{node_name}/{vm_name}")
 async def console(ws: WebSocket, node_name: str, vm_name: str):
+    origin = ws.headers.get("origin")
+    own = {(ws.headers.get(h) or "").lower() for h in ("host", "x-forwarded-host")} - {""}
+    if origin and urllib.parse.urlsplit(origin).netloc.lower() not in own:      # opened by a page of another site
+        await ws.close(code=1008)
+        return
     user = profile(session_user(ws.cookies.get(COOKIE)))
     # the console needs the same right and scope as seeing an instance's login details
     if user is None or await run_in_threadpool(check_access, user, "GET",

@@ -236,7 +236,7 @@ def identity(rf: Redfish) -> dict:
 
 def summary(name: str, server: dict, fresh: bool = False) -> dict:
     cached = _summaries.get(name)
-    if cached and not fresh and time.time() - cached[0] < SUMMARY_SECONDS:
+    if cached and time.time() - cached[0] < (2 if fresh else SUMMARY_SECONDS):      # a Refresh is not repeated within two seconds
         return cached[1]
     try:
         system = client(server, timeout=6).get(SYSTEM)
@@ -1594,9 +1594,13 @@ def log_csv(entries: list) -> str:
     out = io.StringIO()
     writer = csv.writer(out, lineterminator="\r\n")
     writer.writerow(["Time", "Severity", "Message ID", "Description"])
+
+    def cell(value) -> str:                    # a spreadsheet must not read anything from a log as a formula
+        text = str(value if value is not None else "")
+        return "'" + text if text[:1] in "\t\r\n" or text.lstrip()[:1] in ("=", "+", "-", "@") else text
+
     for e in entries:
-        text = e["message"]
-        writer.writerow([e["time"], e["severity"], e["message_id"], ("'" + text) if text[:1] in "=+-@" else text])      # a spreadsheet must not read a log line as a formula
+        writer.writerow([cell(e["time"]), cell(e["severity"]), cell(e["message_id"]), cell(e["message"])])
     return out.getvalue()
 
 

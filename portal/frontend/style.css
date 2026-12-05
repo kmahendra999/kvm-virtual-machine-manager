@@ -288,6 +288,8 @@ button.link:disabled { color: var(--muted); }
 dl.kv.summary { grid-template-columns: 76px 1fr; margin-top: 12px; font-size: 13px; }
 .rule-row { display: grid; grid-template-columns: 150px 150px minmax(0, 1fr) auto; gap: 8px; align-items: center; margin-bottom: 8px; }
 .rule-head { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
+.fw-dir { margin: 14px 0 8px; font-size: 13px; }
+.fw-dir .muted, h3 .muted { font-weight: 400; font-size: 12px; margin-left: 6px; }
 .line-item .spacer { width: 74px; flex: none; }
 @media (max-width: 1000px) { .launch { grid-template-columns: 1fr; } .launch-summary { position: static; } }
 

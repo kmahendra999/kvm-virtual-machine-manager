@@ -108,7 +108,8 @@ class Bucket:
             detail = exc.read()[:2000].decode(errors="replace")
             code = re.search(r"<Code>([^<]+)</Code>", detail)
             message = re.search(r"<Message>([^<]+)</Message>", detail)
-            raise RuntimeError(f"the storage answered {exc.code}" + (f" ({code.group(1)}" + (f": {message.group(1)}" if message else "") + ")" if code else ""))
+            plain = lambda found: re.sub(r"[^A-Za-z0-9 .,:;_/()-]", "", found.group(1))[:120]      # the answer comes from outside: letters only, and short
+            raise RuntimeError(f"the storage answered {exc.code}" + (f" ({plain(code)}" + (f": {plain(message)}" if message else "") + ")" if code else ""))
         except (urllib.error.URLError, OSError) as exc:
             raise RuntimeError(f"the storage cannot be reached ({getattr(exc, 'reason', exc)})")
 
@@ -176,6 +177,9 @@ def history_file(day: datetime.date) -> Optional[bytes]:
     return gzip.compress(text.getvalue().encode(), 6)
 
 
+OWN_KEY_RE = re.compile(r"^(logs/\d{4}-\d{2}-\d{2}/[a-z0-9-]{1,30}/(event-log|lifecycle-log)\.csv|history/\d{4}-\d{2}-\d{2}\.csv\.gz)$")
+
+
 def day_of(key: str) -> Optional[datetime.date]:
     found = re.search(r"(\d{4})-(\d{2})-(\d{2})", key)
     try:
@@ -225,7 +229,7 @@ def export(config: dict, by_hand: bool = False) -> dict:
     for folder, days_kept, reference in (("logs/", int(config["logs_days"]), today_local), ("history/", int(config["history_days"]), today_utc)):
         try:
             for key in bucket.keys(folder):
-                day = day_of(key)
+                day = day_of(key) if OWN_KEY_RE.match(key) else None       # only files this portal wrote are ever removed
                 if day and (reference - day).days > days_kept:
                     bucket.delete(key)
                     deleted += 1
