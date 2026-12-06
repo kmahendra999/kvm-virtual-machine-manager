@@ -1,0 +1,7 @@
+{
+  "name": "kvm-portal-forwarder",
+  "private": true,
+  "devDependencies": {
+    "wrangler": "^4"
+  }
+}

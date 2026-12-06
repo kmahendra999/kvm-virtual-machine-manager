@@ -10,7 +10,7 @@
 #   - The address CHANGES every time the tunnel restarts, also after the machine restarts. It comes back by itself,
 #     but under a new address: run the "show the address" line again. The portal also sends the new one to your
 #     channel when the alert rule "The public address of the portal changes" is on.
-#     A fixed address needs your own domain in Cloudflare.
+#     For a fixed address, see "On a Windows PC" in README.md (a free workers.dev address that follows this one).
 #   - Anyone who has the address reaches the portal's sign-in page. Only the portal's user names and passwords protect it,
 #     so use strong passwords and stop the tunnel when it is not needed.
 services:

@@ -68,6 +68,8 @@ Click the picture to open the video ([docs/video/demo.mp4](docs/video/demo.mp4),
 | `scripts/node/setup-vlans.sh` | Creates lab VLAN bridges on a node |
 | `scripts/New-KvmNode.ps1` | Creates a KVM node as a Hyper-V machine on a Windows PC (for a lab) |
 | `scripts/Deploy-Portal.ps1` | Copies the portal to the controller node and restarts it |
+| `scripts/Install-AutoStart.ps1`, `scripts/Start-Portal.ps1` | Keep the portal running on a Windows PC and its fixed address up to date |
+| `cloudflare/forwarder/` | A Cloudflare Worker that gives the portal a fixed workers.dev address |
 
 ## Requirements
 
@@ -104,6 +106,19 @@ The portal installs its own SSH key on the node and uses the password only for t
 | Back up the data | `docker run --rm -v kvm-virtual-machine-manager_kvm-portal-data:/data -v "$PWD":/backup ubuntu:24.04 tar czf /backup/kvm-portal-data.tgz -C /data .` |
 
 The container restarts by itself after a crash and after the machine restarts.
+
+#### On a Windows PC: start by itself, with a fixed public address
+
+Docker Desktop only runs while someone is signed in to Windows, so on a Windows PC:
+
+1. `powershell -ExecutionPolicy Bypass -File scripts\Install-AutoStart.ps1` adds a scheduled task that runs
+   `scripts\Start-Portal.ps1` at sign-in and every 2 minutes. It starts Docker Desktop if it is not running, starts the portal
+   and the Cloudflare quick tunnel (`docker-compose.tunnel.yml`), and writes what it did to `%LOCALAPPDATA%\kvm-portal-autostart.log`.
+2. For an address that survives restarts without your own domain, deploy the small Worker in `cloudflare/forwarder` to a free
+   Cloudflare account: `cd cloudflare\forwarder`, `npm install`, `npx wrangler login`, then run `scripts\Start-Portal.ps1` once.
+   The portal is then at `https://kvm-portal.<your subdomain>.workers.dev`. The quick tunnel's own address changes whenever it
+   restarts; the script deploys the Worker again pointing at the new one, so the fixed address is back within about two minutes.
+3. To have the portal come back after a restart with no one at the PC, turn on automatic sign-in for the Windows account.
 
 ### As a service on a KVM node
 

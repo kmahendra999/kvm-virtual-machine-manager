@@ -1,0 +1,9 @@
+// The Worker that gives the portal a fixed workers.dev address.
+// scripts\Start-Portal.ps1 deploys it with ORIGIN set to the portal's current quick-tunnel address.
+{
+  "name": "kvm-portal",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-20",
+  "workers_dev": true,
+  "preview_urls": false
+}

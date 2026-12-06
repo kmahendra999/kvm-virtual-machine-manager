@@ -29,3 +29,7 @@ __pycache__/
 *.pyc
 *.log
 *.tmp
+
+# Cloudflare forwarder tooling
+node_modules/
+.wrangler/
