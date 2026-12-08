@@ -36,7 +36,7 @@ const ACT_PERMS = {
   'pool-open': 'network.manage', 'pool-save': 'network.manage', 'pool-delete': 'network.manage',
   'group-open': 'network.manage', 'group-save': 'network.manage', 'group-delete': 'network.manage', 'launch-group-edit': 'network.manage',
   'image-delete': 'images.manage',
-  'add-node': 'infra.manage', 'remove-node': 'infra.manage', 'region-open': 'infra.manage', 'region-delete': 'infra.manage',
+  'add-node': 'infra.manage', 'remove-node': 'infra.manage', 'region-open': 'infra.manage', 'region-delete': 'infra.manage', 'region-edit': 'infra.manage', 'rmap-region': 'infra.manage', 'rmap-save': 'infra.manage',
   'add-user': 'access.manage', 'edit-user': 'access.manage', 'delete-user': 'access.manage',
   'tenant-open': 'access.manage', 'tenant-delete': 'access.manage', 'tenant-move': 'access.manage',
   'role-open': 'access.manage', 'role-delete': 'access.manage', 'role-reset': 'access.manage',
@@ -304,7 +304,7 @@ async function loadRoles() {
 
 // -------------------------------------------------------------- render ---
 function render() {
-  document.querySelectorAll('.sidebar nav a').forEach((a) => a.classList.toggle('active', a.dataset.view === state.view || (state.view === 'launch' && a.dataset.view === 'instances')));
+  document.querySelectorAll('.sidebar nav a').forEach((a) => a.classList.toggle('active', a.dataset.view === state.view || (state.view === 'launch' && a.dataset.view === 'instances') || (state.view === 'topology' && a.dataset.view === 'nodes')));
   const running = state.vms.filter((v) => v.state === 'running').length;
   $('#summary').innerHTML = state.offline
     ? '<span class="badge offline">Portal unreachable</span>'
@@ -331,7 +331,7 @@ function render() {
     pick.closest('label').title = hardwarePage ? 'Not used on the Hardware pages: physical servers are grouped by region only.' : '';
   });
   renderJobs();
-  const views = { dashboard: renderDashboard, instances: renderInstances, images: renderImages, nodes: renderNodes, networks: renderNetworks,
+  const views = { dashboard: renderDashboard, instances: renderInstances, images: renderImages, nodes: renderNodes, topology: renderTopology, networks: renderNetworks,
     groups: renderGroups, directories: renderDirectories, hardware: renderHardware, firmware: renderFirmware, alerts: renderAlerts, archive: renderArchive, regions: renderRegions, tenants: renderTenants, users: renderUsers, roles: renderRoles, keys: renderKeys, scripts: renderScripts, storage: renderStorage, security: renderSecurity, portalkey: renderPortalKey, activity: renderActivity, branding: renderBranding, launch: renderLaunch };
   views[state.view]();
   if (!['launch', 'dashboard'].includes(state.view)) $('#view-actions').insertAdjacentHTML('afterbegin', '<button data-act="page-refresh" title="Fetch this page\'s data again">&#8635; Refresh</button>');
@@ -561,47 +561,111 @@ function nodeHardware(n) {
   const list = hw.list || [];
   const server = list.find((s) => s.node === n.name);
   const free = list.filter((s) => !s.node || s.node === n.name);
-  return `<h3>Physical server</h3>
-    ${server ? `<div class="gpu"><div><button class="link" data-act="hw-goto" data-name="${esc(server.name)}"><strong>${esc(server.name)}</strong></button><br>
-        <span class="muted">${esc([server.model, server.service_tag, server.controller].filter(Boolean).join(' · '))}</span></div>
+  return `<div class="nd-sec"><div class="nd-sec-title">Physical server <span class="muted">the hardware this node runs on</span></div>
+    ${server ? `<div class="nd-row"><div><button class="link" data-act="hw-goto" data-name="${esc(server.name)}"><strong>${esc(server.name)}</strong></button>
+        <span class="muted">${esc([server.model, server.service_tag].filter(Boolean).join(' · '))}</span></div>
       <span>${server.online ? `${hwHealth(server.health)} ${hwPowerBadge(server.power)}` : '<span class="badge offline">controller not reachable</span>'}</span></div>` : ''}
     ${can('hardware.manage') ? `<select data-node-hardware="${esc(n.name)}" aria-label="Physical server of ${esc(n.name)}">
-        <option value="">${server ? 'Unlink from this server' : 'Not linked to a server in Hardware'}</option>
+        <option value="">${server ? 'Unlink from this server' : 'Not linked: choose its server from Hardware'}</option>
         ${free.map((s) => `<option value="${esc(s.name)}" ${server && s.name === server.name ? 'selected' : ''}>${esc(s.name)} (${esc(s.model)})</option>`).join('')}</select>`
-      : server ? '' : '<span class="muted">Not linked to a server in Hardware.</span>'}`;
+      : server ? '' : '<span class="muted">Not linked to a server in Hardware.</span>'}</div>`;
+}
+
+// One usage tile on a node card: a big number, what it means in words, and a bar.
+function nodeStat(label, value, of, unit, words, warnAt = 85) {
+  const pct = of ? Math.min(100, Math.round((value / of) * 100)) : 0;
+  return `<div class="nd-stat" title="${esc(words)}">
+    <span class="nd-stat-label">${label}</span>
+    <span class="nd-stat-value">${value}<small> / ${of} ${unit}</small></span>
+    <div class="meter-track"><div class="meter-fill ${pct > warnAt ? 'high' : ''}" style="width:${pct}%"></div></div>
+    <span class="nd-stat-words">${esc(words)}</span></div>`;
+}
+
+// A network of the node as a small chip: what kind it is, and its details on hover.
+function nodeNetChip(net) {
+  const kind = net.mode === 'nat' ? 'NAT' : net.vlan != null ? `VLAN ${net.vlan}` : net.mode === 'bridge' ? 'Bridge' : net.mode;
+  const detail = net.mode === 'nat' ? `${net.name}: private network of this node with internet access through it${net.subnet ? ' (' + net.subnet.replace('/255.255.255.0', '/24') + ')' : ''}`
+    : net.vlan != null ? `${net.name}: VLAN ${net.vlan}${net.uplink ? ' on ' + net.uplink : ''}${net.trunk ? ', trunk ' + net.trunk : ''}, bridge ${net.bridge}`
+      : `${net.name}: ${net.mode}${net.bridge ? ', bridge ' + net.bridge : ''}`;
+  return `<span class="chip ${net.mode === 'nat' ? 'nat' : 'vlan'} ${net.active ? '' : 'off'}" title="${esc(detail + (net.active ? '' : ' (inactive)'))}">
+    <b>${esc(kind)}</b>${esc(net.name) !== esc(kind).toLowerCase().replace(' ', '') ? ` ${esc(net.name)}` : ''}</span>`;
 }
 
 function renderNodes() {
   $('#view-title').textContent = 'Nodes';
-  $('#view-actions').innerHTML = '<button class="primary" data-act="add-node">Add node</button>';
-  $('#view').innerHTML = '<div class="cards">' + state.nodes.map((n) => `<div class="panel card">
-      <div class="card-head">
-        <div><h2>${esc(n.name)}</h2><span class="muted">${esc(n.host)}${n.local ? ' (controller)' : ''}</span><br><span class="badge">region ${esc(n.region)}</span>
-          ${n.created ? `<br><span class="muted">Added ${esc(n.created)}${n.created_by ? ' by ' + esc(n.created_by) : ''}</span>` : ''}</div>
-        <span class="badge ${n.online ? 'online' : 'offline'}">${n.online ? 'online' : 'offline'}</span>
-      </div>
-      ${n.online ? `
-        <div class="muted">${esc(n.hypervisor)} - ${n.vms_running} running / ${n.vms_total} instances</div>
-        ${meter('vCPUs allocated', n.vcpus_allocated, n.cpus, 'cores')}
-        ${meter('Memory in use', gb(n.mem_total_mb - n.mem_free_mb), gb(n.mem_total_mb), 'GB')}
-        ${n.disk_total_gb ? meter('Storage in use', n.disk_total_gb - n.disk_free_gb, n.disk_total_gb, 'GB') : ''}
-        <h3>GPUs</h3>
-        ${(n.gpus || []).map((g) => `<div class="gpu"><div><strong>${esc(g.name)}</strong><br><span class="muted mono">${esc(g.address)}</span></div>
-          <span class="badge ${g.used_by ? 'creating' : g.ready ? 'active' : ''}">${g.used_by ? 'used by ' + esc(g.used_by) : g.ready ? 'available' : 'passthrough off'}</span></div>`).join('')
-          || '<span class="muted">No GPU detected on this node.</span>'}`
-      : `<div class="error">${esc(n.error || 'Unreachable')}</div>`}
-      ${n.online ? `<h3>Networks and VLAN interfaces</h3>
-        ${(state.networks[n.name] || []).map((net) => `<div class="gpu"><div><strong>${esc(net.name)}</strong> <span class="muted">${netKind(net)}</span><br>
-            <span class="muted mono">${net.mode === 'bridge' ? `${esc(net.uplink || 'no uplink')} &rarr; ${esc(net.bridge)}` : esc(net.subnet || net.bridge)}</span></div>
-          <span class="badge ${net.active ? 'active' : ''}">${net.active ? 'active' : 'inactive'}</span></div>`).join('')
-          || '<span class="muted">Loading...</span>'}
-        <div class="toolbar"><a href="#networks">Manage VLANs and IP pools</a></div>` : ''}
+  $('#view-actions').innerHTML = '<button data-act="topo-open">View network diagram</button><button class="primary" data-act="add-node">Add node</button>';
+  if (!state.nodes.length) {
+    $('#view').innerHTML = '<div class="panel empty">No nodes yet. A node is a server with KVM that runs your instances.<br><button class="primary" data-act="add-node">Add your first node</button></div>';
+    return;
+  }
+  const online = state.nodes.filter((n) => n.online);
+  const sum = (key) => online.reduce((total, n) => total + (n[key] || 0), 0);
+  const memUsed = online.reduce((t, n) => t + (n.mem_total_mb - n.mem_free_mb), 0);
+  // networks of nodes not fetched yet (the page opened before the node list arrived, or a node was just added)
+  if (!state.nodeNetsLoading && online.some((n) => !state.networks[n.name])) {
+    state.nodeNetsLoading = true;
+    Promise.all(online.filter((n) => !state.networks[n.name]).map((n) => api('/networks?node=' + encodeURIComponent(n.name))
+      .then((nets) => { state.networks[n.name] = nets; }).catch(() => { state.networks[n.name] = []; })))
+      .finally(() => { state.nodeNetsLoading = false; if (state.view === 'nodes') render(); });
+  }
+  const tiles = `<div class="tiles nd-tiles">
+    <div class="panel tile"><span class="muted">Nodes online</span><strong>${online.length} <small class="muted">of ${state.nodes.length}</small></strong></div>
+    <div class="panel tile"><span class="muted">Instances running</span><strong>${sum('vms_running')} <small class="muted">of ${sum('vms_total')}</small></strong></div>
+    <div class="panel tile"><span class="muted">vCPUs given to running instances</span><strong>${sum('vcpus_allocated')} <small class="muted">of ${sum('cpus')} cores</small></strong></div>
+    <div class="panel tile"><span class="muted">Memory in use on the nodes</span><strong>${gb(memUsed)} <small class="muted">of ${gb(sum('mem_total_mb'))} GB</small></strong></div>
+  </div>`;
+  const card = (n) => {
+    const vms = (state.allVms || []).filter((v) => v.node === n.name).sort((a, b) => (a.state === 'running' ? 0 : 1) - (b.state === 'running' ? 0 : 1) || a.name.localeCompare(b.name));
+    const nets = state.networks[n.name];
+    const vlanCount = (nets || []).filter((x) => x.vlan != null).length;
+    const head = `<div class="nd-head">
+        <div class="nd-title"><span class="nd-dot ${n.online ? 'on' : 'off'}"></span><h2>${esc(n.name)}</h2>${n.local ? '<span class="badge">controller</span>' : ''}</div>
+        <span class="badge ${n.online ? 'online' : 'offline'}">${n.online ? 'online' : 'offline'}</span></div>
+      <div class="nd-facts">
+        ${n.host ? `<span title="The portal manages this node over SSH at this address"><span class="muted">Address</span> <span class="mono">${esc(n.host)}</span></span>` : ''}
+        <span><span class="muted">Region</span> ${esc(n.region)}</span>
+        ${n.online ? `<span><span class="muted">Runs</span> ${esc(n.hypervisor)}</span>` : ''}
+        ${n.created ? `<span><span class="muted">Added</span> ${esc(n.created)}${n.created_by ? ' by ' + esc(n.created_by) : ''}</span>` : ''}</div>`;
+    if (!n.online) {
+      return `<div class="panel card nd-card off">${head}
+        <div class="nd-problem"><strong>The portal cannot reach this node.</strong><br>${esc(n.error || 'No answer.')}<br>
+          <span class="muted">Check that the server is switched on and that SSH${n.host ? ' to ' + esc(n.host) : ''} works from the portal.</span></div>
+        ${nodeFooter(n)}</div>`;
+    }
+    const memUsedGb = Number(gb(n.mem_total_mb - n.mem_free_mb)), memTotalGb = Number(gb(n.mem_total_mb));
+    const stats = `<div class="nd-stats">
+      ${nodeStat('Instances', n.vms_running, n.vms_total, 'running', n.vms_total ? `${n.vms_running} of ${n.vms_total} instances are running` : 'No instances yet', 101)}
+      ${nodeStat('vCPUs', n.vcpus_allocated, n.cpus, 'cores', n.vcpus_allocated > n.cpus
+        ? `Running instances have ${n.vcpus_allocated} vCPUs on ${n.cpus} cores: more than the cores, so they share them`
+        : `Running instances use ${n.vcpus_allocated} of the ${n.cpus} CPU cores`)}
+      ${nodeStat('Memory', memUsedGb, memTotalGb, 'GB', `${memUsedGb} GB of ${memTotalGb} GB memory is in use; ${gb(n.mem_free_mb)} GB free`)}
+      ${n.disk_total_gb ? nodeStat('Storage', n.disk_total_gb - n.disk_free_gb, n.disk_total_gb, 'GB', `${n.disk_free_gb} GB of ${n.disk_total_gb} GB is free in the default storage`) : ''}</div>`;
+    const vmChips = vms.map((v) => `<button class="chip vm ${v.state === 'running' ? 'run' : ''}" data-act="detail" data-node="${esc(v.node)}" data-name="${esc(v.name)}"
+        title="${esc(`${v.name}: ${v.state}${v.nics.flatMap((x) => x.ips).length ? ', ' + v.nics.flatMap((x) => x.ips).join(', ') : ''}. Click to open.`)}"><span class="nd-dot ${v.state === 'running' ? 'on' : 'off'}"></span>${esc(v.name)}</button>`).join('');
+    const gpus = (n.gpus || []).map((g) => `<span class="chip ${g.used_by ? '' : g.ready ? 'vlan' : 'off'}" title="${esc(g.address)}"><b>GPU</b> ${esc(g.name)} · ${g.used_by ? 'used by ' + esc(g.used_by) : g.ready ? 'available' : 'passthrough off'}</span>`).join('');
+    return `<div class="panel card nd-card">${head}${stats}
+      <div class="nd-sec"><div class="nd-sec-title">Instances on this node <span class="muted">${vms.length ? 'click one to open it' : ''}</span></div>
+        <div class="chips">${vmChips || '<span class="muted">None yet. Launch one from Instances.</span>'}</div></div>
+      <div class="nd-sec"><div class="nd-sec-title">Networks <span class="muted">${nets ? `${vlanCount} VLAN${vlanCount === 1 ? '' : 's'}, ${nets.length} in all; hover for details` : ''}</span></div>
+        <div class="chips">${nets ? nets.map(nodeNetChip).join('') || '<span class="muted">No networks found.</span>' : '<span class="muted">Loading...</span>'}</div></div>
+      ${gpus ? `<div class="nd-sec"><div class="nd-sec-title">GPUs</div><div class="chips">${gpus}</div></div>` : ''}
       ${can('hardware.view') ? nodeHardware(n) : ''}
-      <div class="toolbar"><button class="small" data-act="hw-node-history" data-name="${esc(n.name)}">Show history</button></div>
-      <h3>Region</h3>
-      <select data-node-region="${esc(n.name)}" aria-label="Region of ${esc(n.name)}">${(state.regions || []).map((r) => `<option ${r.name === n.region ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select>
-      ${n.local ? '' : `<div class="toolbar"><button class="small danger" data-act="remove-node" data-name="${esc(n.name)}">Remove from portal</button></div>`}
-    </div>`).join('') + '</div>';
+      ${nodeFooter(n)}</div>`;
+  };
+  $('#view').innerHTML = tiles + '<div class="cards nd-cards">' + state.nodes.map(card).join('') + '</div>';
+}
+
+// The bottom of a node card: its region, and what can be done with it.
+function nodeFooter(n) {
+  return `<div class="nd-foot">
+    <label class="nd-region"><span class="muted">Region</span>
+      <select data-node-region="${esc(n.name)}" aria-label="Region of ${esc(n.name)}">${(state.regions || []).map((r) => `<option ${r.name === n.region ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select></label>
+    <span class="nd-actions">
+      <button class="small" data-act="topo-open" data-name="${esc(n.name)}" title="Show this node in the network diagram">Diagram</button>
+      <button class="small" data-act="hw-node-history" data-name="${esc(n.name)}" title="Charts of this node's load over time">History</button>
+      <button class="small" data-act="net-goto" title="Add VLANs and manage IP pools">Networks</button>
+      ${n.local ? '' : `<button class="small danger" data-act="remove-node" data-name="${esc(n.name)}" title="Stop managing this node in the portal. Its instances keep running.">Remove</button>`}
+    </span></div>`;
 }
 
 function renderNetworks() {
@@ -751,15 +815,17 @@ async function showDirectoryCheck(name) {
 
 function renderRegions() {
   $('#view-title').textContent = 'Regions';
-  $('#view-actions').innerHTML = '<button class="primary" data-act="region-open">Create region</button>';
+  $('#view-actions').innerHTML = '<button data-act="regions-map">Show on the map</button><button class="primary" data-act="region-open">Create region</button>';
   const regions = state.regions || [];
-  $('#view').innerHTML = `<p class="muted" style="margin-top:0">A region groups the nodes of one site. Nodes in a region share its VLANs and IP pools. Move a node to another region on the Nodes page.</p>
-    <div class="panel table-wrap"><table><thead><tr><th>Region</th><th>Nodes</th><th>Instances</th><th>Created</th><th></th></tr></thead>
+  $('#view').innerHTML = `<p class="muted" style="margin-top:0">A region groups the nodes of one site. Nodes in a region share its VLANs and IP pools. Move a node to another region on the Nodes page. A region with a location is drawn on the network map.</p>
+    <div class="panel table-wrap"><table><thead><tr><th>Region</th><th>Location</th><th>Nodes</th><th>Instances</th><th>Created</th><th></th></tr></thead>
     <tbody>${regions.map((r) => `<tr>
       <td><span class="name">${esc(r.name)}</span><br><span class="muted">${esc(r.description)}</span></td>
+      <td>${rmapPlaced(r) ? `${esc(r.place || 'On the map')}<br><span class="muted mono">${r.lat}, ${r.lon}</span>` : '<span class="muted">Not set</span>'}</td>
       <td>${esc(r.nodes.join(', ') || '-')}</td>
       <td>${(state.allVms || []).filter((v) => v.region === r.name).length}</td><td class="nowrap">${made(r)}</td>
       <td class="actions"><button class="small" data-act="region-view" data-name="${esc(r.name)}">View</button>
+        <button class="small" data-act="region-edit" data-name="${esc(r.name)}">${rmapPlaced(r) ? 'Edit location' : 'Set location'}</button>
         ${r.name === 'default' ? '' : `<button class="small danger" data-act="region-delete" data-name="${esc(r.name)}" ${r.nodes.length ? 'disabled' : ''}>Delete</button>`}</td>
     </tr>`).join('')}</tbody></table></div>`;
 }
@@ -1857,12 +1923,13 @@ async function openAction(kind, vm, id) {
   if (kind === 'ip') {
     const nic = vm.nics.find((n) => n.mac === id);
     const pool = poolFor(vm.node, nic.network);
-    Object.assign(act, { mac: id, network: nic.network, gateway: '', dns: '', pool: pool ? (pool.next || 'none free') : '',
+    Object.assign(act, { mac: id, network: nic.network, gateway: '', dns: '', mode: 'manual',
       ip: nic.ips[0] ? `${nic.ips[0]}/${pool ? pool.cidr.split('/')[1] : '24'}` : '' });
   } else if (kind === 'nic') {
     if (!state.networks[vm.node]) { try { state.networks[vm.node] = await api('/networks?node=' + encodeURIComponent(vm.node)); } catch (err) { state.networks[vm.node] = []; } }
     const nets = state.networks[vm.node].filter((n) => n.active);
     Object.assign(act, { network: (nets.find((n) => !n.dhcp) || nets[0] || {}).name || '', ip: '', gateway: '' });
+    act.mode = addressDefault(act);
   } else if (kind === 'volume') {
     act.size = 10;
   } else if (kind === 'size') {
@@ -1884,6 +1951,72 @@ async function openAction(kind, vm, id) {
   drawAction();
 }
 
+// How an interface gets its address in the Add interface and Change IP forms, and what the network's IP pool offers,
+// so the person sees the range and the next free address before typing anything.
+const ipToInt = (ip) => ip.split('.').reduce((n, part) => n * 256 + Number(part), 0);
+const intToIp = (n) => [24, 16, 8, 0].map((s) => Math.floor(n / 2 ** s) % 256).join('.');
+const maskBits = (mask) => String(mask).includes('.') ? ipToInt(mask).toString(2).replace(/0/g, '').length : Number(mask);
+function addressNet(act) {
+  const net = (state.networks[act.node] || []).find((n) => n.name === act.network) || null;
+  const pool = poolFor(act.node, act.network) || null;
+  let subnet = null;           // {base, bits, example, gateway} from the pool, or from a NAT network's own addressing
+  if (pool) {
+    const bits = Number(pool.cidr.split('/')[1]);
+    subnet = { base: pool.cidr.split('/')[0], bits, example: pool.next || pool.start, gateway: pool.gateway };
+  } else if (net && net.subnet) {
+    const [address, mask] = net.subnet.split('/');
+    const bits = maskBits(mask);
+    const base = intToIp(ipToInt(address) - (ipToInt(address) % 2 ** (32 - bits)));
+    subnet = { base, bits, example: intToIp(ipToInt(base) + 50), gateway: address };
+  }
+  return { net, pool, subnet };
+}
+function addressDefault(act) {
+  const { net, pool } = addressNet(act);
+  if (net && net.dhcp) return 'dhcp';
+  return pool && pool.next ? 'auto' : 'manual';
+}
+function addressFields(act, field) {
+  const { net, pool, subnet } = addressNet(act);
+  const adding = act.kind === 'nic';
+  const modes = [];
+  if (adding && net && net.dhcp) modes.push(['dhcp', 'Automatic from the network (DHCP)']);
+  if (pool) modes.push(['auto', pool.next ? `Next free address from the IP pool: ${pool.next}` : 'Next free address from the IP pool (the pool is full)']);
+  modes.push(['manual', 'Enter the address myself']);
+  if (adding) modes.push(['none', 'No address for now']);
+  if (!modes.some(([value]) => value === act.mode)) act.mode = modes[0][0];
+  const info = pool
+    ? `<strong>IP pool ${esc(pool.cidr)}</strong>: addresses ${esc(pool.start)} – ${esc(pool.end)}, ${pool.used} of ${pool.total} in use, ${pool.next ? 'next free <strong class="mono">' + esc(pool.next) + '</strong>' : '<strong>none free</strong>'}${pool.gateway ? `, gateway ${esc(pool.gateway)}` : ''}${pool.dns ? `, DNS ${esc(pool.dns)}` : ''}.`
+    : net && net.dhcp ? `${esc(act.network)} hands out addresses itself (DHCP)${subnet ? ` in ${esc(subnet.base)}/${subnet.bits}` : ''}.`
+      : `${esc(act.network)} has no IP pool, so the portal does not know its free addresses. Enter one that fits the VLAN's subnet, or create a pool under <a href="#networks">Networks and IP pools</a>.`;
+  const example = subnet ? `${subnet.example}/${subnet.bits}` : '10.10.20.21/24';
+  const range = pool ? ` (range ${pool.start} – ${pool.end})` : '';
+  const manual = act.mode === 'manual' ? `<div class="row">
+      ${field('IP address / prefix', 'ip', act.ip, `placeholder="${esc(example + range)}" title="${esc('For example ' + example + range)}"`)}
+      ${field('Gateway (optional)', 'gateway', act.gateway, `placeholder="${esc(subnet && subnet.gateway ? subnet.gateway : '10.10.20.1')}"`)}
+      ${act.kind === 'ip' ? field('DNS server (optional)', 'dns', act.dns, `placeholder="${esc(pool && pool.dns ? pool.dns : '8.8.8.8')}"`) : '<span></span>'}</div>` : '';
+  return `<div class="row"><label class="field"><span>Address</span><select data-bind="act.mode" data-act-redraw="mode">${modes.map(([value, label]) =>
+      `<option value="${value}" ${value === act.mode ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select></label><span></span></div>
+    <p class="hint addr-info">${info}</p>${manual}`;
+}
+// The typed address, with the pool's prefix added when only the address was typed; checked against the pool before sending.
+function addressTyped(act) {
+  const { pool, subnet } = addressNet(act);
+  let typed = (act.ip || '').trim();
+  if (!typed) throw new Error('Enter the IP address, for example ' + (subnet ? `${subnet.example}/${subnet.bits}` : '10.10.20.21/24') + '.');
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(typed) && subnet) typed += '/' + subnet.bits;
+  if (!/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/.test(typed)) throw new Error('The IP address must look like 10.10.20.21/24.');
+  const [address, bits] = typed.split('/');
+  if (subnet && pool) {
+    const size = 2 ** (32 - subnet.bits);
+    if (Math.floor(ipToInt(address) / size) !== Math.floor(ipToInt(subnet.base) / size)) throw new Error(`${address} is not in this network's subnet ${pool.cidr}.`);
+    if (Number(bits) !== subnet.bits) throw new Error(`This network's prefix is /${subnet.bits}, as in ${address}/${subnet.bits}.`);
+    const holder = (pool.addresses || []).find((a) => a.ip === address && a.vm !== act.name);
+    if (holder) throw new Error(`${address} is already used by ${holder.vm}. The next free address is ${pool.next || 'not available (the pool is full)'}.`);
+  }
+  return typed;
+}
+
 function drawAction() {
   const act = store.act;
   const panel = $('#act-panel');
@@ -1891,15 +2024,12 @@ function drawAction() {
   if (!act) { panel.innerHTML = ''; return; }
   const field = (label, bind, value, extra = '') => `<label class="field"><span>${label}</span><input data-bind="act.${bind}" value="${esc(value)}" autocomplete="off" spellcheck="false" ${extra}></label>`;
   const forms = {
-    ip: () => [`Change IP address on ${esc(act.network)}`, `<div class="row">${field('IP address / prefix', 'ip', act.ip, 'placeholder="10.10.10.21/24"')}
-        ${field('Gateway (optional)', 'gateway', act.gateway, 'placeholder="10.10.10.1"')}${field('DNS server (optional)', 'dns', act.dns, 'placeholder="8.8.8.8"')}</div>
-      ${act.pool ? `<div class="line-item"><label><input type="checkbox" data-bind="act.auto"> Take the next free address from the IP pool instead (${esc(act.pool)})</label></div>` : ''}
+    ip: () => [`Change IP address on ${esc(act.network)}`, `${addressFields(act, field)}
       <p class="hint">Applied inside the running instance at once and kept after a reboot. Changing the address you are connected through will drop that connection.</p>`, 'Apply'],
-    nic: () => [`Add network interface`, `<div class="row"><label class="field"><span>Network</span><select data-bind="act.network">${(state.networks[act.node] || []).filter((n) => n.active)
-        .map((n) => `<option value="${esc(n.name)}" ${n.name === act.network ? 'selected' : ''}>${esc(n.name)} (${n.dhcp ? 'NAT, internet' : 'VLAN'})</option>`).join('')}</select></label>
-        ${field('IP address / prefix (optional)', 'ip', act.ip, 'placeholder="10.10.20.21/24"')}${field('Gateway (optional)', 'gateway', act.gateway)}</div>
-      <div class="line-item"><label><input type="checkbox" data-bind="act.auto"> Take the next free address from the network's IP pool instead</label></div>
-      <p class="hint">The interface is attached without a restart. Leave the address empty on a NAT network to get one automatically.</p>`, 'Add interface'],
+    nic: () => [`Add network interface`, `<div class="row"><label class="field"><span>Network</span><select data-bind="act.network" data-act-redraw="network">${(state.networks[act.node] || []).filter((n) => n.active)
+        .map((n) => `<option value="${esc(n.name)}" ${n.name === act.network ? 'selected' : ''}>${esc(n.name)} (${n.dhcp ? 'NAT, internet' : n.vlan != null ? 'VLAN ' + n.vlan : 'bridged'})</option>`).join('')}</select></label><span></span></div>
+      ${addressFields(act, field)}
+      <p class="hint">The interface is attached without a restart${act.mode === 'none' ? '' : '; on a running instance the address is set inside it at once'}.</p>`, 'Add interface'],
     volume: () => [`Add volume`, `<div class="row">${field('Size (GB)', 'size', act.size, 'type="number" min="1" max="2000"')}<span></span><span></span></div>
       <p class="hint">Attached without a restart, then formatted and ${act.family === 'windows' ? 'given a drive letter' : 'mounted under /data'} automatically.</p>`, 'Add volume'],
     size: () => [`Change instance size`, `<div class="row">${field('vCPUs', 'vcpus', act.vcpus, 'type="number" min="1" max="64"')}${field('Memory (GB)', 'memory', act.memory, 'type="number" min="1" max="256" step="0.5"')}<span></span></div>
@@ -1939,8 +2069,10 @@ async function saveAction(button) {
   const act = store.act;
   const base = `/vms/${encodeURIComponent(act.node)}/${encodeURIComponent(act.name)}`;
   const calls = {
-    ip: () => api(base + '/ip', { method: 'POST', body: { mac: act.mac, auto: act.auto, ip: act.auto ? null : act.ip.trim(), gateway: act.gateway.trim() || null, dns: act.dns.trim() || null } }),
-    nic: () => api(base + '/interfaces', { method: 'POST', body: { network: act.network, auto: act.auto, ip: act.auto ? null : act.ip.trim() || null, gateway: act.gateway.trim() || null } }),
+    ip: () => api(base + '/ip', { method: 'POST', body: { mac: act.mac, auto: act.mode === 'auto', ip: act.mode === 'manual' ? addressTyped(act) : null,
+      gateway: act.mode === 'manual' ? act.gateway.trim() || null : null, dns: act.mode === 'manual' ? act.dns.trim() || null : null } }),
+    nic: () => api(base + '/interfaces', { method: 'POST', body: { network: act.network, auto: act.mode === 'auto', ip: act.mode === 'manual' ? addressTyped(act) : null,
+      gateway: act.mode === 'manual' ? act.gateway.trim() || null : null } }),
     volume: () => api(base + '/volumes', { method: 'POST', body: { size_gb: Number(act.size) } }),
     size: () => api(base + '/size', { method: 'PUT', body: { vcpus: Number(act.vcpus), memory_mb: Math.round(Number(act.memory) * 1024) } }),
     move: () => api(base + '/migrate', { method: 'POST', body: { target: act.target, start: !!act.start } }),
@@ -2239,7 +2371,9 @@ document.addEventListener('click', async (event) => {
   if (el.tagName === 'BUTTON') event.stopPropagation();
   if (act === 'isel-toggle' || act === 'isel-pick') { iconSelectAction(act, el); return; }
   if (act.startsWith('hw-') || act.startsWith('fw-')) { hwAction(act, el); return; }      // the Hardware section has its own file, hardware.js
-  if (act.startsWith('al-') || act.startsWith('ar-')) { alAction(act, el); return; }      // alerts, notifications and the archive: monitoring.js
+  if (act.startsWith('al-') || act.startsWith('ar-')) { alAction(act, el); return; }
+  if (act.startsWith('topo-')) { topoAction(act, el); return; }
+  if (act.startsWith('rmap-')) { rmapAction(act, el); return; }      // the world map of regions: regionmap.js      // the network map: topology.js      // alerts, notifications and the archive: monitoring.js
   const form = store.form;
   switch (act) {
     case 'close': closeDrawer(); break;
@@ -2313,6 +2447,7 @@ document.addEventListener('click', async (event) => {
       try { await api(fwPath(), { method: 'DELETE' }); store.fw.enabled = false; store.fw.rules = []; drawFirewall(); toast('Firewall turned off.'); refresh(); } catch (err) { toast(err.message, true); }
       break;
     case 'add-node': showAddNode(); break;
+    case 'net-goto': location.hash = '#networks'; break;
     case 'nw-inspect': case 'nw-back': case 'nw-next': case 'nw-add': case 'nw-disk-add': case 'nw-disk-remove': await addNodeStep(act, el); break;
     case 'remove-node':
       if (!confirm(`Remove node "${name}" from the portal? Its instances keep running.`)) break;
@@ -2371,22 +2506,14 @@ document.addEventListener('click', async (event) => {
       if (!confirm(`Delete firewall group "${name}"?`)) break;
       try { await api('/firewall-groups/' + encodeURIComponent(name), { method: 'DELETE' }); toast('Firewall group deleted.'); await loadGroups(); render(); } catch (err) { toast(err.message, true); }
       break;
-    case 'region-open':
-      store.reg = { name: '', description: '' };
-      openDrawer('Create region', `<label class="field"><span>Name</span><input data-bind="reg.name" placeholder="mumbai" maxlength="30" autocomplete="off"><div class="hint">Lowercase letters, digits and dashes.</div></label>
-        <label class="field"><span>Description</span><input data-bind="reg.description" placeholder="Mumbai data centre" autocomplete="off"></label>
-        <span class="error" id="reg-error" role="alert"></span>
-        <div class="toolbar"><button class="primary" data-act="region-save">Create region</button><button data-act="close">Cancel</button></div>`);
-      break;
-    case 'region-save':
-      syncInputs();
-      try { await api('/regions', { method: 'POST', body: { name: store.reg.name.trim(), description: store.reg.description } }); toast('Region created.'); closeDrawer(); refresh(); } catch (err) { $('#reg-error').textContent = err.message; }
-      break;
+    case 'region-open': rmapEditRegion(null); break;      // regionmap.js: the form with the place on the map
+    case 'region-edit': rmapEditRegion(name); break;
     case 'region-delete':
       if (!confirm(`Delete region "${name}" and its IP pools?`)) break;
       try { await api('/regions/' + encodeURIComponent(name), { method: 'DELETE' }); toast('Region deleted.'); refresh(); } catch (err) { toast(err.message, true); }
       break;
     case 'region-view': state.region = name; applyRegion(); location.hash = '#dashboard'; render(); break;
+    case 'regions-map': state.region = ''; state.node = ''; applyRegion(); topo.mode = 'map'; location.hash = '#topology'; break;
     case 'image-delete':
       if (!confirm(`Delete image "${name}" from ${node}? This cannot be undone.`)) break;
       try { await api(`/images/${encodeURIComponent(node)}/${encodeURIComponent(name)}`, { method: 'DELETE' }); toast('Image deleted.'); loadNodeImages(); } catch (err) { toast(err.message, true); }
@@ -2543,6 +2670,12 @@ document.addEventListener('click', async (event) => {
 document.addEventListener('change', async (event) => {
   const el = event.target;
   if (el.dataset.alKind !== undefined) { syncInputs(); drawAlChannel(); return; }
+  if (el.dataset.actRedraw !== undefined && store.act) {      // the Add interface / Change IP forms: show what the chosen network offers
+    syncInputs();
+    if (el.dataset.actRedraw === 'network') { store.act.mode = addressDefault(store.act); store.act.ip = ''; store.act.gateway = ''; }
+    drawAction();
+    return;
+  }
   if (el.dataset.hwPower !== undefined) { hwPower(el); return; }
   if (el.dataset.hwSpan !== undefined) { hw.span = el.value; el.blur(); loadHwTab(); return; }
   if (el.dataset.nodeHardware) {      // on the Nodes page: link the node to a physical server, or unlink it
@@ -2692,8 +2825,8 @@ document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && 
 function route() {
   if (store.form && $('#launch-root')) syncInputs();      // leaving the launch page: remember what was typed, it is there again on return
   const view = location.hash.slice(1);
-  state.view = ['dashboard', 'instances', 'images', 'nodes', 'networks', 'groups', 'directories', 'hardware', 'firmware', 'alerts', 'archive', 'regions', 'tenants', 'users', 'roles', 'keys', 'scripts', 'storage', 'security', 'portalkey', 'activity', 'branding', 'launch'].includes(view) ? view : 'dashboard';
-  const needs = { images: 'instances.create', networks: 'instances.create', groups: 'instances.modify', directories: 'infra.manage', hardware: 'hardware.view', firmware: 'hardware.view', alerts: 'monitoring.manage', archive: 'monitoring.manage', nodes: 'infra.manage', regions: 'infra.manage',
+  state.view = ['dashboard', 'instances', 'images', 'nodes', 'topology', 'networks', 'groups', 'directories', 'hardware', 'firmware', 'alerts', 'archive', 'regions', 'tenants', 'users', 'roles', 'keys', 'scripts', 'storage', 'security', 'portalkey', 'activity', 'branding', 'launch'].includes(view) ? view : 'dashboard';
+  const needs = { images: 'instances.create', networks: 'instances.create', groups: 'instances.modify', directories: 'infra.manage', hardware: 'hardware.view', firmware: 'hardware.view', alerts: 'monitoring.manage', archive: 'monitoring.manage', nodes: 'infra.manage', topology: 'infra.manage', regions: 'infra.manage',
     tenants: 'access.manage', users: 'access.manage', roles: 'access.manage', keys: 'instances.create', scripts: 'instances.create', storage: 'infra.manage', security: 'access.manage', portalkey: 'access.manage', activity: 'access.manage', branding: 'access.manage', launch: 'instances.create' }[state.view];
   if (state.me && needs && !can(needs)) state.view = 'dashboard';        // pages this role cannot use
   render();
@@ -2714,6 +2847,7 @@ function loadView() {
   if (view === 'archive') { ar.dirty = false; return loadArchive().then(again); }
   if (view === 'images') return loadNodeImages();
   if (view === 'networks') return loadNetworks();
+  if (view === 'topology') { topo.sig = ''; rmap.sig = ''; return loadTopology(); }
   if (view === 'nodes') return Promise.all([loadNetworks(), can('hardware.view') ? loadHardware() : null]).then(again);
   if (view === 'users') return loadUsers();
   if (view === 'dashboard') return Promise.all([loadKeys(), loadGroups(), loadPools()]).then(again);

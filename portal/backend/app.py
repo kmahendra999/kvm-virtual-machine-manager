@@ -224,7 +224,7 @@ ACTIVITY_RULES = [      # method, path pattern, what it is called; {names} come 
     ("PUT", r"/api/directories/(?P<x>[^/]+)", lambda g, b: ("Saved Active Directory domain", f"{g['x']} ({b.get('domain')})")),
     ("DELETE", r"/api/directories/(?P<x>[^/]+)", lambda g, b: ("Deleted Active Directory domain", g["x"])),
     ("POST", r"/api/(?P<k>tenants|regions|keys|scripts)", lambda g, b: (f"Created {g['k'][:-1].replace('key', 'key pair').replace('script', 'startup script')}", str(b.get("name")))),
-    ("PUT", r"/api/(?P<k>tenants|scripts)/(?P<x>[^/]+)", lambda g, b: (f"Changed {g['k'][:-1].replace('script', 'startup script')}", g["x"])),
+    ("PUT", r"/api/(?P<k>tenants|regions|scripts)/(?P<x>[^/]+)", lambda g, b: (f"Changed {g['k'][:-1].replace('script', 'startup script')}", g["x"])),
     ("DELETE", r"/api/(?P<k>tenants|regions|keys|scripts)/(?P<x>[^/]+)", lambda g, b: (f"Deleted {g['k'][:-1].replace('key', 'key pair').replace('script', 'startup script')}", g["x"])),
     ("POST", r"/api/users", lambda g, b: ("Added user", f"{b.get('username')} as {b.get('role')}")),
     ("PUT", r"/api/users/(?P<x>[^/]+)", lambda g, b: ("Changed user access", f"{g['x']} to {b.get('role')}")),
@@ -293,6 +293,7 @@ ROUTE_PERMS = [
     ("*", r"/api/storage/[^/]+(/.*)?", "infra.manage"),
     ("*", r"/api/uploads(/.*)?", "images.manage"),
     ("GET", r"/api/host-interfaces", "infra.manage"),
+    ("GET", r"/api/node-vlans", "infra.manage"),
     ("*", r"/api/networks/[^/]+(/[^/]+)?", "infra.manage"),
     ("*", r"/api/keys(/[^/]+)?", "instances.create"),
     ("DELETE", r"/api/jobs/[^/]+", "instances.view"),
@@ -1112,6 +1113,11 @@ def claim_ip(network: str, node_name: str, vm_name: str, wanted: Optional[str] =
                 raise HTTPException(409, f"The IP pool of '{label}' has no free address left.")
         else:
             address = wanted.split("/")[0]
+            subnet = ipaddress.IPv4Network(pool["cidr"])
+            if ipaddress.IPv4Address(address) not in subnet:
+                raise HTTPException(400, f"{address} is not in the subnet of '{label}' ({pool['cidr']}).")
+            if "/" in wanted and wanted.split("/")[1] != prefix:
+                raise HTTPException(400, f"'{label}' uses the prefix /{prefix}: write {address}/{prefix}.")
             holder = pool_used(network, pool, seen).get(address)
             if holder and not (holder["vm"] == vm_name and holder["node"] == node_name):
                 raise HTTPException(409, f"{address} is already used by '{holder['vm']}'.")
@@ -1961,6 +1967,7 @@ def change_ip(node_name: str, vm_name: str, body: IpChange):
     gateway, dns = check_ip_change(body)
     network = nets[mac]
     claim = claim_ip(network, node_name, vm_name, None if body.auto else body.ip)
+    gateway, dns = gateway or claim["gateway"], dns or claim["dns"]          # an address from the pool comes with its gateway and DNS
     try:
         result = set_guest_ip(dom, mac, claim["ip"], gateway, dns)
     except HTTPException:
@@ -2240,7 +2247,9 @@ def add_interface(node_name: str, vm_name: str, body: InterfaceAdd):
     except libvirt.libvirtError:
         raise HTTPException(400, f"Network '{body.network}' does not exist on {node_name}.")
     if body.ip or body.auto:
-        body.ip = claim_ip(body.network, node_name, vm_name, None if body.auto else body.ip)["ip"]
+        claim = claim_ip(body.network, node_name, vm_name, None if body.auto else body.ip)
+        body.ip = claim["ip"]
+        gateway, dns = gateway or claim["gateway"], dns or claim["dns"]      # an address from the pool comes with its gateway and DNS
     mac = "52:54:00:" + ":".join(f"{secrets.randbelow(256):02x}" for _ in range(3))
     model = "e1000e" if family == "windows" else "virtio"
     filterref = f"<filterref filter='{filter_name(vm_name)}'/>" if has_firewall(root, vm_name) else ""
@@ -2251,7 +2260,11 @@ def add_interface(node_name: str, vm_name: str, body: InterfaceAdd):
     except libvirt.libvirtError as exc:
         if body.ip:
             forget_ip(node_name, body.network, body.ip)
-        raise HTTPException(409, exc.get_error_message())
+        message = exc.get_error_message()
+        if dom.isActive() and re.search(r"PCI slots|hotplug", message, re.I):
+            message = (f"{vm_name} has no free slot for another network card while it is running. "
+                       "Stop the instance, add the interface, then start it again.")
+        raise HTTPException(409, message)
     note = "Interface attached."
     if body.ip and dom.isActive():
         try:
@@ -3138,9 +3151,27 @@ def query_nodes() -> list:
     return out
 
 
-class RegionSpec(BaseModel):
-    name: str
+class RegionPlace(BaseModel):
     description: str = ""
+    place: str = ""                 # where the region is, in words: "Mumbai, India"
+    lat: Optional[float] = None     # where it is drawn on the region map; both or neither
+    lon: Optional[float] = None
+
+
+class RegionSpec(RegionPlace):
+    name: str
+
+
+def region_place(body: RegionPlace) -> dict:
+    """Description and location of a region, checked: a location is a latitude and a longitude, or nothing."""
+    if (body.lat is None) != (body.lon is None):
+        raise HTTPException(400, "Give both the latitude and the longitude, or neither.")
+    if body.lat is not None and not (-90 <= body.lat <= 90 and -180 <= body.lon <= 180):
+        raise HTTPException(400, "Latitude is between -90 and 90, longitude between -180 and 180.")
+    out = {"description": body.description.strip()[:120], "place": body.place.strip()[:80]}
+    if body.lat is not None:
+        out.update(lat=round(body.lat, 4), lon=round(body.lon, 4))
+    return out
 
 
 class NodeRegion(BaseModel):
@@ -3161,7 +3192,20 @@ def add_region(body: RegionSpec):
     regions = load_regions()
     if any(r["name"] == body.name for r in regions):
         raise HTTPException(409, "A region with this name already exists.")
-    regions.append({"name": body.name, "description": body.description.strip()[:120], **stamp()})
+    regions.append({"name": body.name, **region_place(body), **stamp()})
+    save_json(REGIONS_FILE, regions)
+    return {"ok": True}
+
+
+@app.put("/api/regions/{name}")
+def change_region(name: str, body: RegionPlace):
+    """Description and location of a region; its name and nodes stay."""
+    regions = load_regions()
+    region = next((r for r in regions if r["name"] == name), None)
+    if region is None:
+        raise HTTPException(404, "Unknown region.")
+    region.pop("lat", None), region.pop("lon", None)
+    region.update(region_place(body))
     save_json(REGIONS_FILE, regions)
     return {"ok": True}
 
@@ -3625,6 +3669,80 @@ def host_interfaces(node: str):
         elif name != "lo" and kind in (None, "bond", "team", "dummy") and not name.startswith("vnet"):
             trunks.append({"name": name, "up": "UP" in (link.get("flags") or [])})
     return {"trunks": trunks, "bridges": sorted(bridges)}
+
+
+# Runs on the node as root: the VLANs its netplan files declare and those the portal created. Only VLAN and bridge
+# membership leaves the node; nothing else of the netplan files (addresses of other interfaces, Wi-Fi keys) is sent.
+NODE_VLANS_SCRIPT = r"""
+import glob, json, subprocess
+out = {"netplan": [], "portal": [], "files": 0, "links": []}
+try:
+    import yaml
+except ImportError:
+    yaml = None
+for path in sorted(glob.glob("/etc/netplan/*.yaml") + glob.glob("/etc/netplan/*.yml")):
+    out["files"] += 1
+    if yaml is None:
+        continue
+    try:
+        with open(path) as fh:
+            net = (yaml.safe_load(fh) or {}).get("network") or {}
+    except Exception:
+        continue
+    bridges = net.get("bridges") or {}
+    for name, spec in (net.get("vlans") or {}).items():
+        spec = spec or {}
+        bridge = next((b for b, c in bridges.items() if str(name) in [str(i) for i in ((c or {}).get("interfaces") or [])]), None)
+        out["netplan"].append({"interface": str(name), "id": spec.get("id"), "parent": spec.get("link"),
+                               "bridge": bridge, "file": path.rsplit("/", 1)[-1]})
+try:
+    with open("/etc/kvm-portal/vlans") as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) == 2 and parts[1].isdigit():
+                out["portal"].append({"parent": parts[0], "id": int(parts[1])})
+except OSError:
+    pass
+try:
+    out["links"] = json.loads(subprocess.run(["ip", "-j", "-d", "link", "show"], capture_output=True, text=True).stdout or "[]")
+except ValueError:
+    pass
+print(json.dumps(out))
+"""
+
+
+@app.get("/api/node-vlans")
+def node_vlans(node: str):
+    """Every VLAN on a node, wherever it was set up: running on the node, declared in its netplan files, or made in the portal."""
+    ran = node_run(get_node(node), ["sudo", "-n", "python3", "-"], input_text=NODE_VLANS_SCRIPT, timeout=30)
+    try:
+        found = json.loads(ran.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        raise HTTPException(502, "Could not read the node's VLANs.")
+    vlans: Dict[str, dict] = {}
+    for link in found.get("links") or []:
+        info = link.get("linkinfo") or {}
+        if info.get("info_kind") != "vlan":
+            continue
+        name = str(link.get("ifname"))
+        vlans[name] = {"interface": name, "id": (info.get("info_data") or {}).get("id"), "parent": link.get("link"),
+                       "bridge": link.get("master"), "up": "UP" in (link.get("flags") or []), "sources": ["running"]}
+    for item in found.get("netplan") or []:
+        try:
+            vid = int(item.get("id"))
+        except (TypeError, ValueError):
+            continue
+        entry = vlans.setdefault(item["interface"], {"interface": item["interface"], "id": vid, "parent": item.get("parent"),
+                                                     "bridge": item.get("bridge"), "up": False, "sources": []})
+        entry["sources"].append("netplan")
+        entry["netplan_file"] = item.get("file")
+        entry["bridge"] = entry.get("bridge") or item.get("bridge")
+    for item in found.get("portal") or []:
+        entry = vlans.setdefault(f"kpv{item['id']}", {"interface": f"kpv{item['id']}", "id": item["id"], "parent": item["parent"],
+                                                      "bridge": f"brvlan{item['id']}", "up": False, "sources": []})
+        entry["sources"].append("portal")
+    return {"vlans": sorted(vlans.values(), key=lambda v: (v["id"] if isinstance(v["id"], int) else 0, v["interface"])),
+            "netplan_files": found.get("files", 0)}
 
 
 @app.post("/api/networks/{node_name}")
