@@ -465,3 +465,88 @@ button.chip.vm .nd-dot { width: 8px; height: 8px; box-shadow: none; }
 .rmap-mini .rmap-dot { fill: var(--bad); stroke: #fff; stroke-width: 2.5; }
 .rmap-mini .rmap-halo { fill: var(--bad); opacity: .2; }
 @media (max-width: 1000px) { .rmap { flex-direction: column; } .rmap-info { width: 100%; max-height: none; } }
+
+/* Nodes page: a table, one row per node; a click opens its details under the row */
+.nt-hint { margin: 0 0 8px; font-size: 13px; }
+table.nt td { vertical-align: middle; }
+.nt th.nt-caret, .nt td.nt-caret { width: 34px; padding-right: 0; }
+.nt-toggle { width: 26px; height: 26px; padding: 0; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; font-size: 18px; line-height: 1; }
+.nt-toggle span { display: inline-block; transition: transform .15s ease; }
+.nt-row.open .nt-toggle span { transform: rotate(90deg); }
+.nt-row.open, .nt-row.open:hover { background: var(--select-bg); }
+.nt-row.open td { border-bottom-color: transparent; }
+.nt-row.off td.nt-node { box-shadow: inset 3px 0 0 var(--bad); }
+.nt-node { min-width: 150px; }
+.nt-name { display: flex; align-items: center; gap: 8px; }
+.nt-name strong { font-size: 15px; }
+.nt-host { display: block; font-size: 12px; margin: 2px 0 0 18px; }
+.nt-tag { display: inline-block; font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 999px; background: var(--off-bg); color: var(--muted); white-space: nowrap; }
+.nt-tag.warn { background: #fff4d6; color: #8a5a00; }
+.nt-use { min-width: 104px; }
+.nt-num { display: block; font-size: 13px; color: var(--muted); white-space: nowrap; margin-bottom: 5px; }
+.nt-num b { font-size: 15px; color: var(--text); font-weight: 600; }
+.nt-use .meter-track { max-width: 150px; }
+.nt-nets { font-weight: 600; white-space: nowrap; }
+.nt-down { color: var(--bad); font-size: 13px; }
+.nt-detail > td { padding: 0 14px 16px; background: var(--select-bg); }
+.nt-panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 14px; }
+.nt-panel .nd-facts { margin-top: 0; }
+.nt-secs { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 12px 24px; }
+.nt-secs .nd-sec { min-width: 0; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+@media (max-width: 1150px) { .nt .nt-opt { display: none; } }
+.nt-tag.bad { background: var(--bad-bg); color: var(--bad); }
+@media (prefers-reduced-motion: reduce) { .nt-toggle span { transition: none; } }
+
+/* Responsive: a box never grows wider than the screen, and long text wraps inside its box instead of running out of it */
+.panel, .tile, .card, .box-head, .box-body, .nd-stat, .nd-sec, .res, .fact, .chip, .toast, .drawer, .rmap-info, .topo-info { overflow-wrap: break-word; min-width: 0; }
+.box-head { flex-wrap: wrap; }
+.res > span { min-width: 0; }
+.dash-pair { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.cards { grid-template-columns: repeat(auto-fill, minmax(min(330px, 100%), 1fr)); }
+.tiles { grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr)); }
+.choices { grid-template-columns: repeat(auto-fill, minmax(min(165px, 100%), 1fr)); }
+.strip-user strong, .strip-user span { white-space: nowrap; }
+@media (max-width: 1250px) { .dash-pair { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 1250px) and (min-width: 901px) {
+  /* the top strip on a laptop screen: shorter labels so the account and Sign out stay on screen */
+  .region-pick span { display: none; }
+  .region-pick select { min-width: 110px; max-width: 150px; }
+  .strip-right { gap: 10px; }
+  .strip-user { padding-left: 10px; }
+  .brand span { max-width: 22vw; }
+}
+@media (max-width: 1000px) { .dash, .launch { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 600px) {
+  main { padding: 12px; }
+  .res-grid, .facts, .logo-stage, .nd-stats { grid-template-columns: minmax(0, 1fr); }
+  .box-head, .box-body { padding-left: 14px; padding-right: 14px; }
+  .rule-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .user-row, .user-row.no-key { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  #view-actions { flex-wrap: wrap; }
+}
+/* Nodes table on a phone: each node becomes a card, its numbers side by side, its details full width under it */
+@media (max-width: 700px) {
+  table.nt thead { display: none; }
+  table.nt, .nt tbody, .nt tr, .nt-detail > td { display: block; width: 100%; box-sizing: border-box; }
+  .nt tr.nt-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 12px; border-bottom: 1px solid var(--line); }
+  .nt-row td { display: block; padding: 0; border: 0; }
+  .nt-row td.nt-node { flex: 1 1 55%; min-width: 0; }
+  .nt-host { margin-left: 18px; }
+  .nt-num { white-space: normal; }
+  .nt-row td.nt-region { color: var(--muted); font-size: 13px; }
+  .nt-row td.nt-use, .nt-row td.nt-down { flex: 1 1 26%; min-width: 0; }
+  .nt-row td.nt-down { flex-basis: 100%; }
+  .nt-use::before { content: attr(data-label); display: block; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .nt-num { font-size: 12px; }
+  .nt-detail > td { padding: 0 10px 12px; border-bottom: 1px solid var(--line); }
+  .nt-panel { padding: 12px; }
+  .nd-foot { flex-wrap: wrap; }
+}
+/* label and value lists: the value column may shrink, and a long status wraps inside it */
+dl.kv { grid-template-columns: 130px minmax(0, 1fr); }
+dl.kv.health { grid-template-columns: 90px minmax(0, 1fr); }
+dl.kv.summary { grid-template-columns: 76px minmax(0, 1fr); }
+dl.kv dd .badge { white-space: normal; align-items: flex-start; }
+dl.kv dd .badge::before { margin-top: 4px; }
+@media (max-width: 600px) { dl.kv, dl.kv.health { grid-template-columns: minmax(80px, 34%) minmax(0, 1fr); } }

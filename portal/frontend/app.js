@@ -571,16 +571,6 @@ function nodeHardware(n) {
       : server ? '' : '<span class="muted">Not linked to a server in Hardware.</span>'}</div>`;
 }
 
-// One usage tile on a node card: a big number, what it means in words, and a bar.
-function nodeStat(label, value, of, unit, words, warnAt = 85) {
-  const pct = of ? Math.min(100, Math.round((value / of) * 100)) : 0;
-  return `<div class="nd-stat" title="${esc(words)}">
-    <span class="nd-stat-label">${label}</span>
-    <span class="nd-stat-value">${value}<small> / ${of} ${unit}</small></span>
-    <div class="meter-track"><div class="meter-fill ${pct > warnAt ? 'high' : ''}" style="width:${pct}%"></div></div>
-    <span class="nd-stat-words">${esc(words)}</span></div>`;
-}
-
 // A network of the node as a small chip: what kind it is, and its details on hover.
 function nodeNetChip(net) {
   const kind = net.mode === 'nat' ? 'NAT' : net.vlan != null ? `VLAN ${net.vlan}` : net.mode === 'bridge' ? 'Bridge' : net.mode;
@@ -614,45 +604,73 @@ function renderNodes() {
     <div class="panel tile"><span class="muted">vCPUs given to running instances</span><strong>${sum('vcpus_allocated')} <small class="muted">of ${sum('cpus')} cores</small></strong></div>
     <div class="panel tile"><span class="muted">Memory in use on the nodes</span><strong>${gb(memUsed)} <small class="muted">of ${gb(sum('mem_total_mb'))} GB</small></strong></div>
   </div>`;
-  const card = (n) => {
-    const vms = (state.allVms || []).filter((v) => v.node === n.name).sort((a, b) => (a.state === 'running' ? 0 : 1) - (b.state === 'running' ? 0 : 1) || a.name.localeCompare(b.name));
+  state.nodeOpen = state.nodeOpen || new Set();
+  // a usage cell of the table: the numbers, a thin bar, and what they mean on hover
+  const use = (label, value, of, unit, words, warnAt = 85, extra = '') => {
+    const pct = of ? Math.min(100, Math.round((value / of) * 100)) : 0;
+    return `<td class="nt-use" data-label="${label}" title="${esc(words)}"><span class="nt-num"><b>${value}</b> / ${of} ${unit}${extra}</span>
+      <div class="meter-track"><div class="meter-fill ${pct > warnAt ? 'high' : ''}" style="width:${pct}%"></div></div></td>`;
+  };
+  const row = (n) => {
+    const open = state.nodeOpen.has(n.name);
     const nets = state.networks[n.name];
     const vlanCount = (nets || []).filter((x) => x.vlan != null).length;
-    const head = `<div class="nd-head">
-        <div class="nd-title"><span class="nd-dot ${n.online ? 'on' : 'off'}"></span><h2>${esc(n.name)}</h2>${n.local ? '<span class="badge">controller</span>' : ''}</div>
-        <span class="badge ${n.online ? 'online' : 'offline'}">${n.online ? 'online' : 'offline'}</span></div>
-      <div class="nd-facts">
-        ${n.host ? `<span title="The portal manages this node over SSH at this address"><span class="muted">Address</span> <span class="mono">${esc(n.host)}</span></span>` : ''}
-        <span><span class="muted">Region</span> ${esc(n.region)}</span>
-        ${n.online ? `<span><span class="muted">Runs</span> ${esc(n.hypervisor)}</span>` : ''}
-        ${n.created ? `<span><span class="muted">Added</span> ${esc(n.created)}${n.created_by ? ' by ' + esc(n.created_by) : ''}</span>` : ''}</div>`;
-    if (!n.online) {
-      return `<div class="panel card nd-card off">${head}
-        <div class="nd-problem"><strong>The portal cannot reach this node.</strong><br>${esc(n.error || 'No answer.')}<br>
-          <span class="muted">Check that the server is switched on and that SSH${n.host ? ' to ' + esc(n.host) : ''} works from the portal.</span></div>
-        ${nodeFooter(n)}</div>`;
-    }
+    const id = `data-name="${esc(n.name)}"`;
     const memUsedGb = Number(gb(n.mem_total_mb - n.mem_free_mb)), memTotalGb = Number(gb(n.mem_total_mb));
-    const stats = `<div class="nd-stats">
-      ${nodeStat('Instances', n.vms_running, n.vms_total, 'running', n.vms_total ? `${n.vms_running} of ${n.vms_total} instances are running` : 'No instances yet', 101)}
-      ${nodeStat('vCPUs', n.vcpus_allocated, n.cpus, 'cores', n.vcpus_allocated > n.cpus
+    const cells = n.online ? `
+      ${use('Instances', n.vms_running, n.vms_total, 'running', n.vms_total ? `${n.vms_running} of ${n.vms_total} instances are running` : 'No instances yet', 101)}
+      ${use('vCPUs', n.vcpus_allocated, n.cpus, 'cores', n.vcpus_allocated > n.cpus
         ? `Running instances have ${n.vcpus_allocated} vCPUs on ${n.cpus} cores: more than the cores, so they share them`
-        : `Running instances use ${n.vcpus_allocated} of the ${n.cpus} CPU cores`)}
-      ${nodeStat('Memory', memUsedGb, memTotalGb, 'GB', `${memUsedGb} GB of ${memTotalGb} GB memory is in use; ${gb(n.mem_free_mb)} GB free`)}
-      ${n.disk_total_gb ? nodeStat('Storage', n.disk_total_gb - n.disk_free_gb, n.disk_total_gb, 'GB', `${n.disk_free_gb} GB of ${n.disk_total_gb} GB is free in the default storage`) : ''}</div>`;
-    const vmChips = vms.map((v) => `<button class="chip vm ${v.state === 'running' ? 'run' : ''}" data-act="detail" data-node="${esc(v.node)}" data-name="${esc(v.name)}"
-        title="${esc(`${v.name}: ${v.state}${v.nics.flatMap((x) => x.ips).length ? ', ' + v.nics.flatMap((x) => x.ips).join(', ') : ''}. Click to open.`)}"><span class="nd-dot ${v.state === 'running' ? 'on' : 'off'}"></span>${esc(v.name)}</button>`).join('');
-    const gpus = (n.gpus || []).map((g) => `<span class="chip ${g.used_by ? '' : g.ready ? 'vlan' : 'off'}" title="${esc(g.address)}"><b>GPU</b> ${esc(g.name)} · ${g.used_by ? 'used by ' + esc(g.used_by) : g.ready ? 'available' : 'passthrough off'}</span>`).join('');
-    return `<div class="panel card nd-card">${head}${stats}
-      <div class="nd-sec"><div class="nd-sec-title">Instances on this node <span class="muted">${vms.length ? 'click one to open it' : ''}</span></div>
+        : `Running instances use ${n.vcpus_allocated} of the ${n.cpus} CPU cores`, 85, n.vcpus_allocated > n.cpus ? ' <span class="nt-tag warn">shared</span>' : '')}
+      ${use('Memory', memUsedGb, memTotalGb, 'GB', `${memUsedGb} GB of ${memTotalGb} GB memory is in use; ${gb(n.mem_free_mb)} GB free`)}
+      ${n.disk_total_gb ? use('Storage', n.disk_total_gb - n.disk_free_gb, n.disk_total_gb, 'GB', `${n.disk_free_gb} GB of ${n.disk_total_gb} GB is free in the default storage`).replace('<td class="nt-use"', '<td class="nt-use nt-opt"') : '<td class="nt-opt muted">-</td>'}
+      <td class="nt-opt" data-label="Networks">${nets ? `<span class="nt-nets">${vlanCount} VLAN${vlanCount === 1 ? '' : 's'}</span><span class="muted"> of ${nets.length}</span>` : '<span class="muted">...</span>'}</td>`
+      : `<td colspan="5" class="nt-down">${esc(n.error || 'The portal cannot reach this node.')}</td>`;
+    return `<tr class="nt-row clickable ${open ? 'open' : ''} ${n.online ? '' : 'off'}" data-act="node-toggle" ${id}>
+        <td class="nt-caret"><button class="nt-toggle" data-act="node-toggle" ${id} aria-expanded="${open}" aria-label="Details of ${esc(n.name)}"><span aria-hidden="true">›</span></button></td>
+        <td class="nt-node"><span class="nt-name"><span class="nd-dot ${n.online ? 'on' : 'off'}"></span><strong>${esc(n.name)}</strong>${n.local ? '<span class="nt-tag">controller</span>' : ''}${n.online ? '' : '<span class="nt-tag bad">offline</span>'}</span>
+          ${n.host ? `<span class="muted mono nt-host">${esc(n.host)}</span>` : ''}</td>
+        <td class="nt-region">${esc(n.region)}</td>${cells}
+</tr>
+      <tr class="nt-detail" data-detail="${esc(n.name)}" ${open ? '' : 'hidden'}><td colspan="8">${nodeDetails(n)}</td></tr>`;
+  };
+  $('#view').innerHTML = tiles + `<p class="muted nt-hint">Click a node to see its instances, networks, GPUs and physical server.</p>
+    <div class="panel table-wrap"><table class="nt">
+    <thead><tr><th class="nt-caret"><span class="sr-only">Details</span></th><th>Node</th><th>Region</th><th>Instances</th><th>vCPUs</th><th>Memory</th><th class="nt-opt">Storage</th><th class="nt-opt">Networks</th></tr></thead>
+    <tbody>${state.nodes.map(row).join('')}</tbody></table></div>`;
+}
+
+// What opens under a node's row: its facts, instances, networks, GPUs, physical server and actions.
+function nodeDetails(n) {
+  const vms = (state.allVms || []).filter((v) => v.node === n.name).sort((a, b) => (a.state === 'running' ? 0 : 1) - (b.state === 'running' ? 0 : 1) || a.name.localeCompare(b.name));
+  const nets = state.networks[n.name];
+  const vlanCount = (nets || []).filter((x) => x.vlan != null).length;
+  const facts = `<div class="nd-facts">
+      ${n.host ? `<span title="The portal manages this node over SSH at this address"><span class="muted">Address</span> <span class="mono">${esc(n.host)}</span></span>` : ''}
+      <span><span class="muted">Region</span> ${esc(n.region)}</span>
+      ${n.online ? `<span><span class="muted">Runs</span> ${esc(n.hypervisor)}</span>` : ''}
+      ${n.online ? `<span><span class="muted">Memory</span> ${gb(n.mem_free_mb)} GB free of ${gb(n.mem_total_mb)} GB</span>` : ''}
+      ${n.disk_total_gb ? `<span><span class="muted">Storage</span> ${n.disk_free_gb} GB free of ${n.disk_total_gb} GB</span>` : ''}
+      ${n.created ? `<span><span class="muted">Added</span> ${esc(n.created)}${n.created_by ? ' by ' + esc(n.created_by) : ''}</span>` : ''}</div>`;
+  if (!n.online) {
+    return `<div class="nt-panel">${facts}
+      <div class="nd-problem"><strong>The portal cannot reach this node.</strong><br>${esc(n.error || 'No answer.')}<br>
+        <span class="muted">Check that the server is switched on and that SSH${n.host ? ' to ' + esc(n.host) : ''} works from the portal.</span></div>
+      ${nodeFooter(n)}</div>`;
+  }
+  const vmChips = vms.map((v) => `<button class="chip vm ${v.state === 'running' ? 'run' : ''}" data-act="detail" data-node="${esc(v.node)}" data-name="${esc(v.name)}"
+      title="${esc(`${v.name}: ${v.state}${v.nics.flatMap((x) => x.ips).length ? ', ' + v.nics.flatMap((x) => x.ips).join(', ') : ''}. Click to open.`)}"><span class="nd-dot ${v.state === 'running' ? 'on' : 'off'}"></span>${esc(v.name)}</button>`).join('');
+  const gpus = (n.gpus || []).map((g) => `<span class="chip ${g.used_by ? '' : g.ready ? 'vlan' : 'off'}" title="${esc(g.address)}"><b>GPU</b> ${esc(g.name)} · ${g.used_by ? 'used by ' + esc(g.used_by) : g.ready ? 'available' : 'passthrough off'}</span>`).join('');
+  return `<div class="nt-panel">${facts}
+    <div class="nt-secs">
+      <div class="nd-sec"><div class="nd-sec-title">Instances <span class="muted">${vms.length ? `${vms.length}; click one to open it` : ''}</span></div>
         <div class="chips">${vmChips || '<span class="muted">None yet. Launch one from Instances.</span>'}</div></div>
       <div class="nd-sec"><div class="nd-sec-title">Networks <span class="muted">${nets ? `${vlanCount} VLAN${vlanCount === 1 ? '' : 's'}, ${nets.length} in all; hover for details` : ''}</span></div>
         <div class="chips">${nets ? nets.map(nodeNetChip).join('') || '<span class="muted">No networks found.</span>' : '<span class="muted">Loading...</span>'}</div></div>
       ${gpus ? `<div class="nd-sec"><div class="nd-sec-title">GPUs</div><div class="chips">${gpus}</div></div>` : ''}
       ${can('hardware.view') ? nodeHardware(n) : ''}
-      ${nodeFooter(n)}</div>`;
-  };
-  $('#view').innerHTML = tiles + '<div class="cards nd-cards">' + state.nodes.map(card).join('') + '</div>';
+    </div>
+    ${nodeFooter(n)}</div>`;
 }
 
 // The bottom of a node card: its region, and what can be done with it.
@@ -2447,6 +2465,16 @@ document.addEventListener('click', async (event) => {
       try { await api(fwPath(), { method: 'DELETE' }); store.fw.enabled = false; store.fw.rules = []; drawFirewall(); toast('Firewall turned off.'); refresh(); } catch (err) { toast(err.message, true); }
       break;
     case 'add-node': showAddNode(); break;
+    case 'node-toggle': {
+      const open = !state.nodeOpen.has(name);
+      if (open) state.nodeOpen.add(name); else state.nodeOpen.delete(name);
+      const sel = `[data-name="${CSS.escape(name)}"]`;
+      document.querySelector(`tr.nt-row${sel}`)?.classList.toggle('open', open);
+      document.querySelector(`tr.nt-row${sel} .nt-toggle`)?.setAttribute('aria-expanded', open);
+      const detail = document.querySelector(`tr.nt-detail[data-detail="${CSS.escape(name)}"]`);
+      if (detail) detail.hidden = !open;
+      break;
+    }
     case 'net-goto': location.hash = '#networks'; break;
     case 'nw-inspect': case 'nw-back': case 'nw-next': case 'nw-add': case 'nw-disk-add': case 'nw-disk-remove': await addNodeStep(act, el); break;
     case 'remove-node':
