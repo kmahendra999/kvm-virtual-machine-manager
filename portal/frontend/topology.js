@@ -329,48 +329,56 @@ function topoFocus(id) {
 function topoInfo(id) {
   const it = topo.info[id];
   if (!it) return '';
-  const pin = topo.pinned === id ? ' <span class="badge">kept</span>' : '';
+  const pin = topo.pinned === id ? '<span class="nt-tag" title="Kept here. Click it again, or an empty spot, to let go.">kept</span>' : '';
+  const head = (title, tags = '') => `<div class="topo-head"><h3>${title}</h3>${tags}${pin}</div>`;
+  // an instance as a row: its state, name and addresses; a click opens it
+  const vmRow = (v, sub) => `<li><button class="topo-vmrow" data-act="detail" data-node="${esc(v.node)}" data-name="${esc(v.name)}" title="Open ${esc(v.name)}">
+      <span class="nd-dot ${v.state === 'running' ? 'on' : 'off'}"></span><span class="grow"><strong>${esc(v.name)}</strong>${sub ? `<span class="muted mono">${esc(sub)}</span>` : ''}</span>
+      <span class="muted">${esc(v.state)}</span></button></li>`;
+  const vmList = (vms, sub) => vms.length ? `<ul class="topo-vms">${vms.map((v) => vmRow(v, sub(v))).join('')}</ul>` : '<p class="muted">None.</p>';
+  const ipsOf = (v) => v.nics.flatMap((n) => n.ips).join(', ');
   const model = topoModel();
   if (it.kind === 'vm' || it.kind === 'nic') {
     const vm = it.vm;
     const nicRows = vm.nics.map((nic) => {
       const lane = it.col.lanes.find((l) => topoOnLane(nic, l));
-      return `<div class="topo-nic ${it.kind === 'nic' && it.nic.mac === nic.mac ? 'sel' : ''}"><strong>${esc(nic.network || '?')}</strong> <span class="muted">${lane ? esc(topoLaneKind(lane)) : ''}</span><br>
-        <span class="mono">${esc(nic.ips.join(', ') || 'no address seen')}</span> <span class="muted mono">${esc(nic.mac)}</span><br>
+      return `<div class="topo-nic ${it.kind === 'nic' && it.nic.mac === nic.mac ? 'sel' : ''}"><strong>${esc(nic.network || '?')}</strong><span class="muted">${lane ? esc(topoLaneKind(lane)) : ''}</span>
+        <span class="mono">${esc(nic.ips.join(', ') || 'no address seen')}</span> <span class="muted mono">${esc(nic.mac)}</span>
         <span class="muted">Route: ${lane ? esc(topoRoute(vm, nic, lane, model)) : '-'}</span></div>`;
     }).join('');
-    return `<h3>${esc(vm.name)}${pin}</h3>
-      <p><span class="badge ${vm.state === 'running' ? 'running' : ''}">${esc(vm.state)}</span> on <strong>${esc(vm.node)}</strong>${vm.tenant ? ` · tenant ${esc(vm.tenant)}` : ''}<br>
-      <span class="muted">${esc(vm.os || '')} · ${vm.vcpus} vCPU · ${gb(vm.memory_mb)} GB</span></p>
+    return `${head(esc(vm.name), `<span class="badge ${vm.state === 'running' ? 'running' : ''}">${esc(vm.state)}</span>`)}
+      <div class="topo-facts"><span><span class="muted">Node</span> ${esc(vm.node)}</span>${vm.tenant ? `<span><span class="muted">Tenant</span> ${esc(vm.tenant)}</span>` : ''}
+        ${vm.os ? `<span><span class="muted">System</span> ${esc(vm.os)}</span>` : ''}<span><span class="muted">Size</span> ${vm.vcpus} vCPU · ${gb(vm.memory_mb)} GB</span></div>
       <h4>${vm.nics.length} network interface${vm.nics.length === 1 ? '' : 's'}</h4>${nicRows || '<p class="muted">None.</p>'}
       <div class="toolbar"><button class="small" data-act="detail" data-node="${esc(vm.node)}" data-name="${esc(vm.name)}">Open instance</button></div>`;
   }
   if (it.kind === 'node') {
     const { node, vms, lanes } = it.col;
     const found = topo.vlans[node.name] || {};
-    return `<h3>${esc(node.name)}${pin}</h3>
-      <p><span class="badge ${node.online ? 'online' : 'offline'}">${node.online ? 'online' : 'offline'}</span> region ${esc(node.region)}<br>
-      <span class="muted">${node.host ? 'The portal reaches it over SSH at ' + esc(node.host) : node.local ? 'The controller node' : ''}</span></p>
-      <h4>Networks and VLANs</h4>${lanes.map((l) => `<div class="topo-nic"><strong>${esc(l.name)}</strong> <span class="muted">${esc(topoLaneKind(l))}</span></div>`).join('') || '<p class="muted">None found.</p>'}
-      ${found.netplan_files != null ? `<p class="muted">${found.netplan_files} netplan file${found.netplan_files === 1 ? '' : 's'} read on the node.</p>` : ''}
-      <h4>${vms.length} instance${vms.length === 1 ? '' : 's'}</h4><p>${vms.map((v) => `${esc(v.name)} <span class="muted">(${esc(v.state)}${v.nics.flatMap((n) => n.ips).length ? ' · ' + esc(v.nics.flatMap((n) => n.ips).join(', ')) : ''})</span>`).join('<br>') || '<span class="muted">None.</span>'}</p>`;
+    return `${head(esc(node.name), `<span class="badge ${node.online ? 'online' : 'offline'}">${node.online ? 'online' : 'offline'}</span>`)}
+      <div class="topo-facts"><span><span class="muted">Region</span> ${esc(node.region)}</span>
+        ${node.host ? `<span title="The portal reaches it over SSH at this address"><span class="muted">SSH</span> <span class="mono">${esc(node.host)}</span></span>` : node.local ? '<span>The controller node</span>' : ''}</div>
+      <h4>Networks and VLANs <span class="muted">${lanes.length}</span></h4>${lanes.map((l) => `<div class="topo-nic"><strong>${esc(l.name)}</strong><span class="muted">${esc(topoLaneKind(l))}</span></div>`).join('') || '<p class="muted">None found.</p>'}
+      ${found.netplan_files != null ? `<p class="muted topo-note">${found.netplan_files} netplan file${found.netplan_files === 1 ? '' : 's'} read on the node.</p>` : ''}
+      <h4>Instances <span class="muted">${vms.length}; click one to open it</span></h4>${vmList(vms, ipsOf)}
+      <div class="toolbar"><button class="small" data-act="topo-node-page" data-name="${esc(node.name)}">Show on the Nodes page</button></div>`;
   }
   if (it.kind === 'seg' || (it.kind === 'lane' && it.seg)) {
     const seg = it.seg;
-    return `<h3>${seg.vlan != null ? 'VLAN ' + esc(seg.vlan) : esc(seg.name)}${pin}</h3>
+    return `${head(seg.vlan != null ? 'VLAN ' + esc(seg.vlan) : esc(seg.name))}
       <p class="muted">${seg.members.length > 1 ? `Joins ${seg.members.length} nodes: ${esc(seg.members.join(', '))}.` : `Only on ${esc(seg.members[0])}: no other node shown carries it.`}</p>
-      <h4>On the nodes</h4>${seg.lanes.map(({ node, lane }) => `<div class="topo-nic"><strong>${esc(node)}</strong>: ${esc(lane.name)} <span class="muted">${esc(topoLaneKind(lane))}</span></div>`).join('')}
-      <h4>Instances on it</h4><p>${topoSegVms(seg).map((v) => {
+      <h4>On the nodes</h4>${seg.lanes.map(({ node, lane }) => `<div class="topo-nic"><strong>${esc(node)}: ${esc(lane.name)}</strong><span class="muted">${esc(topoLaneKind(lane))}</span></div>`).join('')}
+      <h4>Instances on it</h4>${vmList(topoSegVms(seg), (v) => {
         const ips = v.nics.filter((nic) => seg.lanes.some(({ node, lane }) => node === v.node && topoOnLane(nic, lane))).flatMap((nic) => nic.ips);
-        return `${esc(v.name)} <span class="muted">on ${esc(v.node)}${ips.length ? ' · ' + esc(ips.join(', ')) : ''}</span>`;
-      }).join('<br>') || '<span class="muted">None.</span>'}</p>`;
+        return `on ${v.node}${ips.length ? ' · ' + ips.join(', ') : ''}`;
+      })}`;
   }
   if (it.kind === 'lane') {
     const vms = it.col.vms.filter((v) => v.nics.some((nic) => topoOnLane(nic, it.lane)));
-    return `<h3>${esc(it.lane.name)}${pin}</h3><p class="muted">${esc(topoLaneKind(it.lane))} on ${esc(it.col.node.name)}</p>
-      <h4>Instances on it</h4><p>${vms.map((v) => `${esc(v.name)} <span class="muted">${esc(v.nics.filter((nic) => topoOnLane(nic, it.lane)).flatMap((nic) => nic.ips).join(', '))}</span>`).join('<br>') || '<span class="muted">None.</span>'}</p>`;
+    return `${head(esc(it.lane.name))}<p class="muted">${esc(topoLaneKind(it.lane))} on ${esc(it.col.node.name)}</p>
+      <h4>Instances on it</h4>${vmList(vms, (v) => v.nics.filter((nic) => topoOnLane(nic, it.lane)).flatMap((nic) => nic.ips).join(', '))}`;
   }
-  return `<h3>KVM portal${pin}</h3><p class="muted">Reaches ${state.nodes.length} node${state.nodes.length === 1 ? '' : 's'} over SSH.</p>`;
+  return `${head('KVM portal')}<p class="muted">Reaches ${state.nodes.length} node${state.nodes.length === 1 ? '' : 's'} over SSH.</p>`;
 }
 
 function topoApplyZoom() {
@@ -389,6 +397,12 @@ function topoAction(act, el) {
     return;
   }
   if (act === 'topo-back') { location.hash = '#nodes'; return; }
+  if (act === 'topo-node-page') {      // the node's row on the Nodes page, opened
+    state.nodeOpen = state.nodeOpen || new Set();
+    state.nodeOpen.add(el.dataset.name);
+    location.hash = '#nodes';
+    return;
+  }
   if (act !== 'topo-zoom') return;
   const step = el.dataset.id;
   if (step === 'fit') {

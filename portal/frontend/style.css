@@ -550,3 +550,37 @@ dl.kv.summary { grid-template-columns: 76px minmax(0, 1fr); }
 dl.kv dd .badge { white-space: normal; align-items: flex-start; }
 dl.kv dd .badge::before { margin-top: 4px; }
 @media (max-width: 600px) { dl.kv, dl.kv.health { grid-template-columns: minmax(80px, 34%) minmax(0, 1fr); } }
+
+/* Side panels of the network diagram and the region map: room inside the box, and the full width when they sit under the drawing */
+.topo-info, .rmap-info { padding: 16px 18px; box-sizing: border-box; line-height: 1.45; }
+.topo-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-bottom: 8px; }
+.topo-head h3 { margin: 0; font-size: 17px; min-width: 0; overflow-wrap: anywhere; }
+.topo-head .badge { font-size: 13px; }
+.topo-facts { display: flex; flex-wrap: wrap; gap: 4px 16px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.topo-info h4 { margin: 14px 0 8px; display: flex; align-items: baseline; gap: 8px; }
+.topo-info h4 .muted { font-weight: 400; font-size: 12px; }
+.topo-nic { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; margin-bottom: 6px; border: 1px solid var(--line); border-left: 3px solid var(--line); border-radius: 6px; background: var(--head-bg); }
+.topo-nic .mono { overflow-wrap: anywhere; }
+.topo-note { margin: 4px 0 0; font-size: 12px; }
+.topo-vms { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.topo-vmrow { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; font: inherit; color: inherit; cursor: pointer; }
+.topo-vmrow:hover { border-color: var(--accent); background: var(--select-bg); }
+.topo-vmrow .grow { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.topo-vmrow .grow .mono { font-size: 12px; overflow-wrap: anywhere; }
+.topo-vmrow > .muted { font-size: 12px; white-space: nowrap; }
+@media (max-width: 1100px) { .topo { align-items: stretch; } .topo-info { width: 100%; } }
+@media (max-width: 1000px) { .rmap { align-items: stretch; } }
+@media (max-width: 600px) { .topo-info, .rmap-info { padding: 12px 14px; } }
+/* Page title and its buttons: the buttons move under the title when both do not fit on one line */
+.topbar { flex-wrap: wrap; row-gap: 10px; }
+.topbar > :first-child { flex: 1 1 auto; min-width: min(260px, 100%); }
+.topbar-actions { flex-wrap: wrap; align-items: center; }
+/* Phones: the instance page tabs scroll sideways, and form rows (interfaces, disks) wrap onto two lines */
+.tabs { overflow-x: auto; scrollbar-width: thin; }
+.tabs .tab { flex: none; white-space: nowrap; }
+@media (max-width: 600px) {
+  .line-item { flex-wrap: wrap; }
+  .line-item.nic label { width: 100%; }
+  .line-item.nic select, .line-item.nic select.mode, .line-item.nic .nic-auto, .line-item input[type=text] { flex: 1 1 100%; width: auto; }
+  .line-item .spacer { display: none; }
+}
