@@ -953,7 +953,9 @@ async function showImageForm(preset = {}) {
   if (!state.images || !state.images.length) { try { state.images = await api('/images'); } catch (err) { state.images = []; } }
   if (!state.osTypes) { try { state.osTypes = await api('/os-types'); } catch (err) { state.osTypes = [{ id: 'custom', label: 'Custom image', group: '', icon: 'custom', family: 'linux' }]; } }
   await loadStorage(node);
-  store.img = { node, storage: preset.storage || 'default', name: '', kind: preset.kind || 'disk', os: 'custom', mode: preset.file ? 'file' : 'url', url: '', file: preset.file || '', busy: '' };
+  const places = ((state.storage || {})[node] || []).filter((p) => p.active && !p.hidden);      // never the hidden standard folder
+  const home = places.find((p) => p.holds_downloads) || places.find((p) => p.default) || places[0] || { name: 'default' };
+  store.img = { node, storage: preset.storage || home.name, name: '', kind: preset.kind || 'disk', os: 'custom', mode: preset.file ? 'file' : 'url', url: '', file: preset.file || '', busy: '' };
   drawImageForm();
 }
 function drawImageForm() {
@@ -964,7 +966,7 @@ function drawImageForm() {
   openDrawer(img.file ? 'Use a file as an image' : 'Add image or ISO', `
     <div class="row">
       <label class="field"><span>Node</span><select data-bind="img.node" data-img-redraw="node" ${img.file ? 'disabled' : ''}>${state.nodes.filter((n) => n.online).map((n) => `<option ${n.name === img.node ? 'selected' : ''}>${esc(n.name)}</option>`).join('')}</select></label>
-      <label class="field"><span>Storage</span><select data-bind="img.storage" ${img.file ? 'disabled' : ''}>${pools.filter((p) => p.active).map((p) => `<option value="${esc(p.name)}" ${p.name === img.storage ? 'selected' : ''}>${esc(p.name)} (${esc(p.path)}, ${p.free_gb} GB free)</option>`).join('')}</select></label>
+      <label class="field"><span>Storage</span><select data-bind="img.storage" ${img.file ? 'disabled' : ''}>${pools.filter((p) => p.active && (!p.hidden || p.name === img.storage)).map((p) => `<option value="${esc(p.name)}" ${p.name === img.storage ? 'selected' : ''}>${esc(p.name)} (${esc(p.path)}, ${p.free_gb} GB free)</option>`).join('')}</select></label>
     </div>
     <label class="field"><span>Image name</span><input data-bind="img.name" value="${esc(img.name)}" placeholder="debian-12" maxlength="30" autocomplete="off" spellcheck="false"><div class="hint">Lowercase letters, digits and dashes.</div></label>
     <div class="row">
@@ -1029,14 +1031,16 @@ function renderStorage() {
   $('#view').innerHTML = `<p class="muted" style="margin-top:0">A storage is a folder on a node, usually a mounted disk or pool such as <code>/pool-nvme1</code>. Instance disks, images and ISOs live in storages; you choose the storage when you launch an instance.</p>`
     + state.nodes.filter((n) => n.online).map((node) => `<div class="node-head"><h3>${esc(node.name)} <span class="muted">(region ${esc(node.region)})</span></h3>
         <button class="small" data-act="storage-open" data-node="${esc(node.name)}">Add storage</button></div>
-      <div class="panel table-wrap"><table><thead><tr><th>Storage</th>${regionHead()}<th>Folder on the node</th><th>Used</th><th>Status</th><th></th></tr></thead>
-      <tbody>${(node.storage || []).map((s) => `<tr>
-        <td class="name">${esc(s.name)}</td>${regionCells(node)}<td class="mono">${esc(s.path)}</td>
+      <div class="panel table-wrap"><table><thead><tr><th>Storage</th>${regionHead()}<th>Folders on the node</th><th>Used for</th><th>Used</th><th>Status</th><th></th></tr></thead>
+      <tbody>${(node.storage || []).map((s) => `<tr class="${s.hidden ? 'muted' : ''}">
+        <td class="name">${esc(s.name)}</td>${regionCells(node)}
+        <td><span class="mono">${esc(s.path)}</span> <span class="muted">instance disks</span>${s.images_path && !s.hidden ? `<br><span class="mono">${esc(s.images_path)}</span> <span class="muted">images and ISOs</span>` : ''}</td>
+        <td>${s.hidden ? 'Not used for anything new' : [s.default ? 'New instances' : '', s.holds_downloads ? 'Downloaded images' : ''].filter(Boolean).join(', ') || 'When chosen'}</td>
         <td style="min-width:220px">${s.active ? meter('', s.total_gb - s.free_gb, s.total_gb, 'GB') : '-'}</td>
         <td><span class="badge ${s.active ? 'active' : ''}">${s.active ? 'active' : 'inactive'}</span></td>
         <td class="actions"><button class="small" data-act="storage-files" data-node="${esc(node.name)}" data-name="${esc(s.name)}" ${s.active ? '' : 'disabled'}>Browse images and ISOs</button>
           ${s.name === 'default' ? '' : `<button class="small danger" data-act="storage-remove" data-node="${esc(node.name)}" data-name="${esc(s.name)}">Remove</button>`}</td>
-      </tr>`).join('') || '<tr><td colspan="5" class="muted">No storage found.</td></tr>'}</tbody></table></div>`).join('');
+      </tr>`).join('') || '<tr><td colspan="7" class="muted">No storage found.</td></tr>'}</tbody></table></div>`).join('');
 }
 async function showStorageFiles(node, name) {
   openDrawer(`Files in ${name} on ${node}`, '<p class="muted">Looking for image and ISO files...</p>');
@@ -2262,9 +2266,9 @@ function drawAddNode() {
       <h3>The server's own storage disks <span class="muted">(${nw.disks.length})</span></h3>
       ${nw.disks.map((d, i) => `<div class="panel box" style="margin-bottom:10px">
         <div class="row"><label class="field"><span>Storage ${i + 1}: name</span><input data-bind="nw.disks.${i}.name" value="${esc(d.name)}" placeholder="pool1" maxlength="40" autocomplete="off" spellcheck="false"></label>
-          <label class="field"><span>Path of the disk on the server</span><input data-bind="nw.disks.${i}.path" value="${esc(d.path)}" placeholder="/storage/pool1" autocomplete="off" spellcheck="false"></label></div>
-        <div class="row"><label class="field"><span>Folder for instance disks</span><input data-bind="nw.disks.${i}.vms" value="${esc(d.vms)}" placeholder="${esc((d.path || '/storage/pool1') + '/vms')}" autocomplete="off" spellcheck="false"></label>
-          <label class="field"><span>Folder for images and installer discs (ISO)</span><input data-bind="nw.disks.${i}.images" value="${esc(d.images)}" placeholder="${esc((d.path || '/storage/pool1') + '/images')}" autocomplete="off" spellcheck="false"></label></div>
+          <label class="field"><span>Path of the disk on the server</span><input data-bind="nw.disks.${i}.path" value="${esc(d.path)}" placeholder="/pool1" autocomplete="off" spellcheck="false"></label></div>
+        <div class="row"><label class="field"><span>Folder for instance disks</span><input data-bind="nw.disks.${i}.vms" value="${esc(d.vms)}" placeholder="${esc((d.path || '/pool1') + '/VMs')}" autocomplete="off" spellcheck="false"></label>
+          <label class="field"><span>Folder for images and installer discs (ISO)</span><input data-bind="nw.disks.${i}.images" value="${esc(d.images)}" placeholder="${esc((d.path || '/pool1') + '/ISO')}" autocomplete="off" spellcheck="false"></label></div>
         <p class="hint">Leave the two folders empty to use the ones shown in grey. They are created if they do not exist; the disk itself must already be mounted.</p>
         ${roles(String(i))}
         <div class="toolbar"><button class="small danger" data-act="nw-disk-remove" data-id="${i}">Remove this storage</button></div></div>`).join('') || '<p class="muted">None added. Add one for each data disk you want the portal to use.</p>'}
@@ -2578,15 +2582,18 @@ document.addEventListener('click', async (event) => {
     case 'image-open': showImageForm(); break;
     case 'image-save': saveImage(el); break;
     case 'storage-open':
-      store.sto = { node, name: '', path: '' };
-      openDrawer(`Add storage on ${node}`, `<label class="field"><span>Storage name</span><input data-bind="sto.name" placeholder="nvme1" maxlength="40" autocomplete="off" spellcheck="false"></label>
-        <label class="field"><span>Folder on the node</span><input data-bind="sto.path" placeholder="/pool-nvme1" autocomplete="off" spellcheck="false"><div class="hint">The folder must already exist on ${esc(node)} (a mounted disk or pool). Nothing in it is changed.</div></label>
+      store.sto = { node, name: '', path: '', folders: true, forInstances: false, forImages: false };
+      openDrawer(`Add storage on ${node}`, `<label class="field"><span>Storage name</span><input data-bind="sto.name" placeholder="pool2" maxlength="40" autocomplete="off" spellcheck="false"></label>
+        <label class="field"><span>Folder on the node</span><input data-bind="sto.path" placeholder="/pool2" autocomplete="off" spellcheck="false"><div class="hint">The folder must already exist on ${esc(node)}: usually the place a data disk is mounted. Files already in it are not changed.</div></label>
+        <label class="line-item"><input type="checkbox" data-bind="sto.folders" checked> <span>Keep instance disks in its <code>VMs</code> folder and images and ISOs in its <code>ISO</code> folder (created if missing)</span></label>
+        <label class="line-item"><input type="checkbox" data-bind="sto.forInstances"> New instances on ${esc(node)} go to this storage</label>
+        <label class="line-item"><input type="checkbox" data-bind="sto.forImages"> Downloaded images and installer ISOs of ${esc(node)} go to this storage</label>
         <span class="error" id="sto-error" role="alert"></span>
         <div class="toolbar"><button class="primary" data-act="storage-save">Add storage</button><button data-act="close">Cancel</button></div>`);
       break;
     case 'storage-save':
       syncInputs();
-      try { await api('/storage/' + encodeURIComponent(store.sto.node), { method: 'POST', body: { name: store.sto.name.trim(), path: store.sto.path.trim() } }); toast('Storage added.'); closeDrawer(); refresh(); } catch (err) { $('#sto-error').textContent = err.message; }
+      try { await api('/storage/' + encodeURIComponent(store.sto.node), { method: 'POST', body: { name: store.sto.name.trim(), path: store.sto.path.trim(), folders: !!store.sto.folders, for_instances: !!store.sto.forInstances, for_images: !!store.sto.forImages } }); toast('Storage added.'); closeDrawer(); refresh(); } catch (err) { $('#sto-error').textContent = err.message; }
       break;
     case 'storage-remove':
       if (!confirm(`Stop using "${name}" on ${node} as a storage? The files in its folder are not deleted.`)) break;

@@ -52,6 +52,7 @@ PROVISION_SCRIPT = ROOT / "node" / "provision-vm.sh"
 NOVNC_DIR = Path("/usr/share/novnc")
 SPICE_DIR = Path("/usr/share/spice-html5")
 IMAGE_DIR = "/var/lib/libvirt/images"
+DISK_FOLDER, ISO_FOLDER = "VMs", "ISO"      # on a storage disk such as /pool1: instance disks in /pool1/VMs, images and ISOs in /pool1/ISO
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10"]
 
 LINUX_NOTE, WINDOWS_NOTE = "Ready in about a minute", "Unattended install, 10-60 minutes"
@@ -2866,7 +2867,7 @@ def migrate(node_name: str, vm_name: str, body: Migration, request: Request):
         raise HTTPException(409, f"{target['name']} has no network named " + ", ".join(missing) + ". Add it there first (Networks page).")
     if any(j["name"] == vm_name and j["status"] == "running" for j in jobs.values()):
         raise HTTPException(409, f"'{vm_name}' is busy with another task.")
-    target_dir = storage_path(target, body.storage)
+    target_dir = new_files_path(target, body.storage)
     need = sum(dom.blockInfo(d.find("target").get("dev"))[2] for d in root.findall("devices/disk") if d.get("device") == "disk" and d.find("source") is not None)
     space = next((s["free_gb"] for s in node_storage(target, dst) if s["path"] == target_dir), None)
     if space is not None and need / 1024 ** 3 > space - 2:
@@ -2945,7 +2946,7 @@ def launch(body: VMCreate, request: Request):
     from_iso = bool(custom) and custom["kind"] == "iso"
     if from_iso and (body.extra_user or body.extra_users or body.key_name or body.ssh_key):
         raise HTTPException(400, "Users and keys cannot be set up when installing from an ISO: you create them in the installer.")
-    disk_dir = storage_path(node, body.storage)
+    disk_dir = new_files_path(node, body.storage)
     first_start = startup_script(user, image["family"], body.scripts, body.startup_script)
     if from_iso and first_start:
         raise HTTPException(400, "A startup script cannot run when installing from an ISO.")
@@ -3262,8 +3263,8 @@ def set_node_region(name: str, body: NodeRegion):
 class NodeStorage(BaseModel):
     name: str
     path: str                              # where the disk is mounted on the node, for example /storage/pool1
-    disk_path: Optional[str] = None        # folder for instance disks (default: <path>/vms)
-    image_path: Optional[str] = None       # folder for images and installer discs (default: <path>/images)
+    disk_path: Optional[str] = None        # folder for instance disks (default: <path>/VMs)
+    image_path: Optional[str] = None       # folder for images and installer discs (default: <path>/ISO)
 
 
 class NodeCreate(BaseModel):
@@ -3292,8 +3293,8 @@ def setup_node_storage(node: dict, conn, body: NodeCreate):
     plans = []
     for spec, name in zip(body.storages, names):
         base = spec.path.strip().rstrip("/")
-        disks = (spec.disk_path or "").strip().rstrip("/") or base + "/vms"
-        images = (spec.image_path or "").strip().rstrip("/") or base + "/images"
+        disks = (spec.disk_path or "").strip().rstrip("/") or base + "/" + DISK_FOLDER
+        images = (spec.image_path or "").strip().rstrip("/") or base + "/" + ISO_FOLDER
         if not POOL_NAME_RE.match(name):
             raise HTTPException(400, f"Storage name '{name}': letters, digits, '-', '_' or '.', at most 40 characters.")
         for label, folder in (("path", base), ("folder for instance disks", disks), ("folder for images and installer discs", images)):
@@ -3904,6 +3905,14 @@ def storage_path(node: dict, name: Optional[str]) -> str:
     return found["path"]
 
 
+def new_files_path(node: dict, name: Optional[str]) -> str:
+    """Where new disks or images go: like storage_path, but never the standard folder of a node told not to use it."""
+    chosen = name or node.get("default_storage") or "default"
+    if chosen == "default" and node.get("use_default") is False:
+        raise HTTPException(400, f"{node['name']} keeps nothing new in the standard folder {IMAGE_DIR}. Choose one of its own storages.")
+    return storage_path(node, chosen)
+
+
 def disk_owners(conn) -> dict:
     """Every file used by an instance on this node: path -> instance name."""
     owners = {}
@@ -3920,6 +3929,29 @@ def disk_owners(conn) -> dict:
 class StorageSpec(BaseModel):
     name: str
     path: str
+    folders: bool = True             # instance disks in <path>/VMs, images and ISOs in <path>/ISO; otherwise the folder itself
+    for_instances: bool = False      # new instances on the node go to this storage
+    for_images: bool = False         # downloaded images and installer discs of the node go here
+
+
+def storage_root(node: dict, name: str, path: str) -> str:
+    """The whole storage: /pool1 for a storage with its disks in /pool1/VMs and its images in /pool1/ISO, else its folder."""
+    images = uploads_dir(node, name, path)
+    parent = os.path.dirname(path)
+    return parent if parent not in ("", "/") and os.path.dirname(images) == parent else path
+
+
+def set_node_fields(node_name: str, **fields):
+    """Changes settings of one node in the node list, replaced in one step."""
+    nodes = load_nodes()
+    for n in nodes:
+        if n["name"] == node_name:
+            for key, value in fields.items():
+                if value is None:
+                    n.pop(key, None)
+                else:
+                    n[key] = value
+    save_json(NODES_FILE, nodes)
 
 
 @app.get("/api/storage")
@@ -3941,14 +3973,19 @@ def add_storage(node_name: str, body: StorageSpec):
         raise HTTPException(400, "Path: an absolute folder such as /pool-nvme1 (letters, digits, '-', '_', '.', '+').")
     if node_run(node, ["sudo", "test", "-d", path]).returncode != 0:
         raise HTTPException(400, f"The folder {path} does not exist on {node_name}. Create or mount it there first.")
+    disks, images = (path + "/" + DISK_FOLDER, path + "/" + ISO_FOLDER) if body.folders else (path, path + "/uploads")
     conn = connect(node)
     for pool, existing in dir_pools(conn):
         if pool.name() == name:
             raise HTTPException(409, f"A storage named '{name}' already exists on {node_name}.")
-        if existing == path:
-            raise HTTPException(409, f"{path} is already the storage '{pool.name()}'.")
+        if existing in (path, disks):
+            raise HTTPException(409, f"{existing} is already the storage '{pool.name()}'.")
+    if body.folders:
+        made = node_run(node, ["sudo", "mkdir", "-p", disks, images])
+        if made.returncode != 0:
+            raise HTTPException(502, f"Could not create {disks} and {images}: {made.stderr.strip()[-200:]}")
     try:
-        pool = conn.storagePoolDefineXML(f"<pool type='dir'><name>{name}</name><target><path>{path}</path></target></pool>", 0)
+        pool = conn.storagePoolDefineXML(f"<pool type='dir'><name>{name}</name><target><path>{disks}</path></target></pool>", 0)
         try:
             pool.setAutostart(1)
             pool.create(0)
@@ -3957,6 +3994,10 @@ def add_storage(node_name: str, body: StorageSpec):
             raise
     except libvirt.libvirtError as exc:
         raise HTTPException(409, exc.get_error_message())
+    folders = dict(node.get("storage_images") or {}, **{name: images})
+    set_node_fields(node_name, storage_images=folders,
+                    default_storage=name if body.for_instances else node.get("default_storage"),
+                    image_dir=images if body.for_images else node.get("image_dir"))
     _image_cache.pop(node_name, None)
     return {"ok": True}
 
@@ -3976,7 +4017,8 @@ def remove_storage(node_name: str, name: str):
     users = sorted({vm for file, vm in disk_owners(conn).items() if file.startswith(path + "/")})
     if users:
         raise HTTPException(409, "Instances still have disks in this storage: " + ", ".join(users) + ".")
-    images = [i["label"] for i in custom_images(node, fresh=True) if i["path"].startswith(path + "/")]
+    root = storage_root(node, name, path)
+    images = [i["label"] for i in custom_images(node, fresh=True) if i["path"].startswith(root + "/")]
     if images:
         raise HTTPException(409, "Images still live in this storage: " + ", ".join(images) + ". Delete them first.")
     try:
@@ -3988,6 +4030,8 @@ def remove_storage(node_name: str, name: str):
                 pool.undefine()
     except libvirt.libvirtError as exc:
         raise HTTPException(409, exc.get_error_message())
+    folders = {k: v for k, v in (node.get("storage_images") or {}).items() if k != name}
+    set_node_fields(node_name, storage_images=folders or None)
     _image_cache.pop(node_name, None)
     return {"ok": True}
 
@@ -3996,8 +4040,8 @@ def remove_storage(node_name: str, name: str):
 def storage_files(node_name: str, name: str):
     """The image and ISO files lying in a storage (two folder levels deep), and what each is used for."""
     node = get_node(node_name)
-    path = storage_path(node, name)
-    listing = node_run(node, ["sudo", "find", path, "-maxdepth", "3", "-type", "f", "(", "-name", "*.iso", "-o", "-name", "*.qcow2",
+    path = storage_root(node, name, storage_path(node, name))
+    listing = node_run(node, ["sudo", "find", path, "-maxdepth", "4", "-type", "f", "(", "-name", "*.iso", "-o", "-name", "*.qcow2",
                               "-o", "-name", "*.img", "-o", "-name", "*.raw", ")", "-printf", "%s\\t%p\\n"], timeout=60)
     owners = disk_owners(connect(node))
     images = {i["path"]: i["label"] for i in custom_images(node)}
@@ -4420,7 +4464,7 @@ class UploadSpec(BaseModel):
     kind: str = "disk"                 # "disk" (a ready disk image) or "iso" (an installer)
     base: str = "generic-linux"        # how it is started; set from os_type when that is given
     os_type: Optional[str] = None      # which operating system it is, one of OS_TYPES
-    storage: str = "default"
+    storage: Optional[str] = None      # the storage it goes to (default: where the node keeps its downloads)
     url: Optional[str] = None          # fetch from this address ...
     file: Optional[str] = None         # ... or use this file that already lies in the storage
     tenants: list = []                 # set by the portal from who adds it, never taken from the request
@@ -4441,7 +4485,9 @@ def check_upload(node_name: str, spec: UploadSpec, user: dict) -> tuple:
     base = next((i for i in BASES if i["id"] == spec.base), None)
     if base is None:
         raise HTTPException(400, "Unknown operating system.")
-    folder = uploads_dir(node, spec.storage or node.get("default_storage") or "default", storage_path(node, spec.storage))
+    spec.storage = spec.storage or next((name for name, path in (node.get("storage_images") or {}).items() if path == node.get("image_dir")), None) \
+        or node.get("default_storage") or "default"
+    folder = uploads_dir(node, spec.storage, new_files_path(node, spec.storage))
     if any(i["label"] == spec.name for i in custom_images(node, fresh=True)):
         raise HTTPException(409, f"An image named '{spec.name}' already exists on {node_name}.")
     if any(j["name"] == spec.name and j["node"] == node_name and j["status"] == "running" for j in jobs.values()):
@@ -4561,6 +4607,7 @@ def add_upload(body: UploadSpec, node: str, request: Request):
         if not can(request.state.user, "infra.manage"):
             raise HTTPException(403, "Only who manages the nodes can turn a file in the storage into an image.")
         root = storage_path(target, body.storage)
+        root = storage_root(target, body.storage or target.get("default_storage") or "default", root)
         path = f"{root}/{body.file}"
         if not SAFE_PATH_RE.match(path) or ".." in path or not path.endswith(IMAGE_FILE_TYPES):
             raise HTTPException(400, "This file cannot be used (unsupported name or type).")
