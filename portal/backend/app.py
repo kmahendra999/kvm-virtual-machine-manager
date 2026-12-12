@@ -314,6 +314,10 @@ ROUTE_PERMS = [
     ("GET", r"/api/pubkey", "infra.manage"),
     ("*", r"/api/(users|tenants)(/.*)?", "access.manage"),
 ]
+# The services an account can be given. Staff accounts made before services existed have all of them.
+SERVICES = {"kvm": "KVM virtual machines", "k8s": "VMs on Kubernetes"}
+# What only a KVM account may use (the lists /api/vms and /api/nodes answer empty instead).
+KVM_PATHS = re.compile(r"/api/(vms/.+|images(/.*)?|uploads(/.*)?|networks(/.*)?|storage(/.*)?|pools/.+|node-vlans|host-interfaces)")
 TENANTS_FILE = DATA_DIR / "tenants.json"
 ROLES_FILE = DATA_DIR / "roles.json"
 DEFAULT_TENANT = "default"
@@ -353,7 +357,9 @@ def profile(username: Optional[str]) -> Optional[dict]:
     return {"user": username, "role": role, "role_label": info["label"],
             "permissions": info["permissions"],
             "regions": ["*"] if everything else record.get("regions") or [],
-            "tenants": ["*"] if everything else record.get("tenants") or []}
+            "tenants": ["*"] if everything else record.get("tenants") or [],
+            "services": list(SERVICES) if everything or record.get("services") is None else [x for x in record["services"] if x in SERVICES],
+            "customer": bool(record.get("customer"))}
 
 
 def can(user: dict, permission: str) -> bool:
@@ -378,6 +384,8 @@ def check_access(user: dict, method: str, path: str, query_node: Optional[str]) 
             break
     if needed == "superadmin-only" and user["role"] != "superadmin" or needed != "superadmin-only" and not can(user, needed):
         return "Your role does not allow this."
+    if "kvm" not in user["services"] and (KVM_PATHS.fullmatch(path) or method != "GET" and path == "/api/vms"):
+        return "Your account does not include KVM virtual machines."
     known_nodes = {n["name"] for n in load_nodes()}
     vm_path = re.match(r"/api/vms/([^/]+)/([^/]+)", path)
     other = re.match(r"/api/(?:images|nodes|storage|networks)/([^/]+)", path)
@@ -505,7 +513,8 @@ def set_vm_tenant(dom, tenant: str):
 
 
 def visible(user: dict, region: str, tenant: Optional[str] = None) -> bool:
-    return allowed(user["regions"], region) and (tenant is None or allowed(user["tenants"], tenant))
+    """Whether a KVM instance (or job) of this region and tenant is within the user's reach."""
+    return "kvm" in user["services"] and allowed(user["regions"], region) and (tenant is None or allowed(user["tenants"], tenant))
 
 
 @app.get("/api/me")
@@ -759,6 +768,11 @@ def visitor_address(request: Request) -> str:
     return forwarded.strip()[:45] or (request.client.host if request.client else "unknown")
 
 
+def signup_note(username: str, password: str) -> Optional[str]:
+    """Replaced by the sign-up module: what to tell someone whose sign-up is not approved yet."""
+    return None
+
+
 @app.post("/api/auth/login")
 def auth_login(body: Credentials, request: Request, response: Response):
     # Counted per visitor and account, so that one visitor's mistakes do not lock out everyone who comes through the
@@ -776,6 +790,9 @@ def auth_login(body: Credentials, request: Request, response: Response):
     if total >= USER_MAX_FAILURES:
         raise HTTPException(429, "Too many failed attempts for this account. Wait ten minutes and try again.")
     if not check_password(username, body.password):
+        note = signup_note(username, body.password)      # a sign-up still waiting: say so instead of "wrong password"
+        if note:
+            raise HTTPException(403, note)
         if len(failures) > 20000:
             failures.clear()
         failures[client] = (count + 1 if now - last < LOCKOUT_SECONDS else 1, now)
@@ -817,6 +834,7 @@ class UserSpec(BaseModel):
     role: str = "viewer"
     regions: List[str] = []
     tenants: List[str] = []
+    services: Optional[List[str]] = None           # None: all services (staff)
 
 
 def check_user_access(body: UserSpec) -> dict:
@@ -824,14 +842,17 @@ def check_user_access(body: UserSpec) -> dict:
     if body.role not in all_roles():
         raise HTTPException(400, "Unknown role.")
     if body.role == "superadmin":
-        return {"role": "superadmin", "regions": ["*"], "tenants": ["*"]}
+        return {"role": "superadmin", "regions": ["*"], "tenants": ["*"], "services": None}
+    if body.services is not None and any(x not in SERVICES for x in body.services):
+        raise HTTPException(400, "Unknown service.")
     regions, tenants = {r["name"] for r in load_regions()}, {t["name"] for t in load_tenants()}
     if any(r != "*" and r not in regions for r in body.regions) or any(t != "*" and t not in tenants for t in body.tenants):
         raise HTTPException(400, "Unknown region or tenant.")
     if not body.regions or not body.tenants:
         raise HTTPException(400, "Give the user access to at least one region and one tenant.")
     return {"role": body.role, "regions": ["*"] if "*" in body.regions else sorted(set(body.regions)),
-            "tenants": ["*"] if "*" in body.tenants else sorted(set(body.tenants))}
+            "tenants": ["*"] if "*" in body.tenants else sorted(set(body.tenants)),
+            "services": None if body.services is None else [x for x in SERVICES if x in body.services]}
 
 
 def superadmins(users: dict) -> list:
@@ -877,6 +898,8 @@ def update_user(username: str, body: UserSpec, request: Request):
         if len(body.password) < MIN_PASSWORD:
             raise HTTPException(400, f"Password must be at least {MIN_PASSWORD} characters.")
         users[username].update(hash_password(body.password))
+    if body.services is None and access["role"] != "superadmin":      # not sent: the services stay as they are
+        access["services"] = users[username].get("services")
     users[username].update(access)
     save_users(users)
     if body.password:                              # a reset password signs the user out wherever the old one was used
@@ -3100,7 +3123,7 @@ def _version(number: int) -> str:
 def list_nodes(request: Request):
     """Nodes of the user's regions. Capacity and addresses are shown only to those who manage the infrastructure."""
     user = request.state.user
-    nodes = [n for n in all_nodes() if allowed(user["regions"], n["region"])]
+    nodes = [n for n in all_nodes() if allowed(user["regions"], n["region"])] if "kvm" in user["services"] else []
     if can(user, "infra.manage"):
         return nodes
     return [{"name": n["name"], "region": n["region"], "online": n["online"], "local": n["local"],
@@ -5010,7 +5033,7 @@ LOGO_TYPES = {"png": (b"\x89PNG\r\n\x1a\n", "image/png"), "jpg": (b"\xff\xd8\xff
 MAX_LOGO_BYTES = 2 * 1024 * 1024
 
 
-DEFAULT_TITLE = "KVM Virtual Machine Manager"
+DEFAULT_TITLE = "VM Manager"
 BRANDING_FILE = DATA_DIR / "branding.json"
 MAX_TITLE = 60
 
@@ -5100,6 +5123,10 @@ app.include_router(alerts.router)
 import archive  # noqa: E402  (daily export of logs and history to S3-compatible storage, and reading old history back)
 
 app.include_router(archive.router)
+
+import accounts  # noqa: E402  (self sign-up, e-mail verification and approval of new customer accounts)
+
+app.include_router(accounts.router)
 
 if SPICE_DIR.is_dir():
     app.mount("/spice", StaticFiles(directory=str(SPICE_DIR)), name="spice")

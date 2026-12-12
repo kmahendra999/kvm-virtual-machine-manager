@@ -45,6 +45,7 @@ const ACT_PERMS = {
   'net-open': 'infra.manage', 'net-remove': 'infra.manage',
   'script-open': 'instances.create', 'script-save': 'instances.create', 'script-delete': 'instances.create', 'startup-log': 'instances.operate',
   'key-open': 'instances.create', 'key-save': 'instances.create', 'key-delete': 'instances.create',
+  'su-approve': 'access.manage', 'su-reject': 'access.manage', 'su-delete': 'access.manage', 'su-settings': 'access.manage',
 };
 function gate() {
   if (!state.me) return;
@@ -52,7 +53,7 @@ function gate() {
     const needed = el.dataset.act === 'act-open' && el.dataset.kind === 'image' ? 'images.manage' : ACT_PERMS[el.dataset.act];
     if (needed && !can(needed) && !el.hidden) el.hidden = true;
   });
-  document.querySelectorAll('[data-perm]').forEach((el) => { const hide = !can(el.dataset.perm); if (el.hidden !== hide) el.hidden = hide; });
+  document.querySelectorAll('[data-perm]').forEach((el) => { const hide = !can(el.dataset.perm) || (el.dataset.service && !hasService(el.dataset.service)); if (el.hidden !== hide) el.hidden = hide; });
   document.querySelectorAll('[data-node-region]').forEach((el) => { if (!can('infra.manage') && !el.disabled) el.disabled = true; });
 }
 // Operating system marks, drawn here so the portal needs no image files. The mark is chosen from the
@@ -202,8 +203,8 @@ function showAuth(mode) {
   const setup = mode === 'setup';
   $('#auth').dataset.mode = mode;
   $('#auth').innerHTML = `<div class="auth-card panel">
-    <img class="auth-logo" src="logo.png" alt="${esc(state.title || 'KVM Virtual Machine Manager')}">
-    ${state.title && state.title !== 'KVM Virtual Machine Manager' ? `<h1 class="auth-title">${esc(state.title)}</h1>` : ''}
+    <img class="auth-logo" src="logo.png" alt="${esc(state.title || 'VM Manager')}">
+    ${state.title && state.title !== 'VM Manager' ? `<h1 class="auth-title">${esc(state.title)}</h1>` : ''}
     <form id="auth-form">
       ${setup ? '<p class="muted">Create the administrator account.</p>' : ''}
       <label class="field"><span>User name</span><input id="a-user" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
@@ -213,9 +214,11 @@ function showAuth(mode) {
       <button class="primary" type="submit">${setup ? 'Create account' : 'Sign in'}</button>
       <span class="error" id="a-error" role="alert"></span>
     </form>
+    ${setup ? '' : '<p class="auth-alt" id="auth-alt"></p>'}
   </div>`;
   $('#auth').hidden = false;
   $('#a-user').focus();
+  if (!setup) authExtras();      // "Create an account", when sign-up is on (signup.js)
 }
 
 function afterSignIn() {
@@ -236,6 +239,7 @@ async function boot() {
     document.body.classList.toggle('own-logo', !!status.logo_custom);      // the built-in logo sits on a white tile; an uploaded one is shown as it is
     state.user = status.user;
     state.me = status.user ? status : null;
+    if (await checkVerifyLink()) return;          // opened from the link in a sign-up confirmation mail (signup.js)
     if (status.setup_required) showAuth('setup');
     else if (!status.user) showAuth('login');
   } catch (err) { state.offline = true; }
@@ -257,6 +261,7 @@ async function refresh() {
     }
     state.loaded = true;
     state.offline = false;
+    loadSignupCount();                 // the number beside Sign-up requests
   } catch (err) {
     state.offline = true;
   }
@@ -332,15 +337,21 @@ function render() {
   });
   renderJobs();
   const views = { dashboard: renderDashboard, instances: renderInstances, images: renderImages, nodes: renderNodes, topology: renderTopology, networks: renderNetworks,
-    groups: renderGroups, directories: renderDirectories, hardware: renderHardware, firmware: renderFirmware, alerts: renderAlerts, archive: renderArchive, regions: renderRegions, tenants: renderTenants, users: renderUsers, roles: renderRoles, keys: renderKeys, scripts: renderScripts, storage: renderStorage, security: renderSecurity, portalkey: renderPortalKey, activity: renderActivity, branding: renderBranding, launch: renderLaunch };
+    groups: renderGroups, directories: renderDirectories, hardware: renderHardware, firmware: renderFirmware, alerts: renderAlerts, archive: renderArchive, regions: renderRegions, tenants: renderTenants, users: renderUsers, signups: renderSignups, roles: renderRoles, keys: renderKeys, scripts: renderScripts, storage: renderStorage, security: renderSecurity, portalkey: renderPortalKey, activity: renderActivity, branding: renderBranding, launch: renderLaunch };
   views[state.view]();
   if (!['launch', 'dashboard'].includes(state.view)) $('#view-actions').insertAdjacentHTML('afterbegin', '<button data-act="page-refresh" title="Fetch this page\'s data again">&#8635; Refresh</button>');
 }
 
 function renderDashboard() {
-  $('#view-title').textContent = 'KVM dashboard';
-  $('#view-actions').innerHTML = '<button class="primary" data-act="launch">Launch instance</button>';
+  $('#view-title').textContent = 'Dashboard';
+  $('#view-actions').innerHTML = hasService('kvm') ? '<button class="primary" data-act="launch">Launch instance</button>' : '';
   if (!state.loaded) { $('#view').innerHTML = '<div class="panel empty">Loading...</div>'; return; }
+  if (!hasService('kvm')) {           // an account given only VMs on Kubernetes
+    $('#view').innerHTML = `<div class="panel su-welcome"><h2>Welcome${state.me && state.me.user ? ', ' + esc(state.me.user) : ''}</h2>
+      <p>Your account can use: <strong>${esc((state.me.services || []).map((x) => SERVICE_LABELS[x] || x).join(', ') || 'no service yet')}</strong>.</p>
+      <p class="muted">VMs on Kubernetes are being added to the portal. You will be able to launch machines here as soon as the clusters of your regions are ready.</p></div>`;
+    return;
+  }
   const online = state.nodes.filter((n) => n.online);
   const sum = (key) => online.reduce((total, n) => total + (n[key] || 0), 0);
   const running = state.vms.filter((v) => v.state === 'running').length;
@@ -1072,13 +1083,13 @@ function renderUsers() {
   const users = state.users || [];
   const scope = (list) => (list.includes('*') ? 'All' : esc(list.join(', ') || 'None'));
   $('#view').innerHTML = `<div class="panel table-wrap"><table>
-    <thead><tr><th>User name</th><th>Role</th><th>Regions</th><th>Tenants</th><th>Created</th><th></th></tr></thead>
+    <thead><tr><th>User name</th><th>Role</th><th>Services</th><th>Regions</th><th>Tenants</th><th>Created</th><th></th></tr></thead>
     <tbody>${users.map((u) => `<tr>
-      <td><span class="name">${esc(u.username)}</span>${u.current ? ' <span class="muted">(you)</span>' : ''}</td>
-      <td>${esc(u.role_label)}</td><td>${scope(u.regions)}</td><td>${scope(u.tenants)}</td><td class="nowrap">${made(u)}</td>
+      <td><span class="name">${esc(u.username)}</span>${u.current ? ' <span class="muted">(you)</span>' : ''}${u.customer ? ' <span class="nt-tag" title="Signed up and was approved">customer</span>' : ''}</td>
+      <td>${esc(u.role_label)}</td><td>${esc((u.services || []).map((x) => SERVICE_LABELS[x] || x).join(', ') || 'None')}</td><td>${scope(u.regions)}</td><td>${scope(u.tenants)}</td><td class="nowrap">${made(u)}</td>
       <td class="actions"><button class="small" data-act="edit-user" data-name="${esc(u.username)}">Edit access</button>
         ${u.current ? '' : `<button class="small danger" data-act="delete-user" data-name="${esc(u.username)}">Delete</button>`}</td>
-    </tr>`).join('') || '<tr><td colspan="5" class="muted">Loading...</td></tr>'}</tbody></table></div>
+    </tr>`).join('') || '<tr><td colspan="7" class="muted">Loading...</td></tr>'}</tbody></table></div>
     <p class="hint">A user only sees and reaches instances in the regions and tenants they are given. What each role allows is on the <a href="#roles">Roles</a> page, where you can also create your own roles.</p>`;
 }
 
@@ -1094,7 +1105,7 @@ async function loadBranding() {
 }
 // The portal's name: on the browser tab, in the header and on the sign-in page.
 function applyTitle(title) {
-  state.title = title || 'KVM Virtual Machine Manager';
+  state.title = title || 'VM Manager';
   document.title = state.title;
   const brand = document.querySelector('.brand span');
   if (brand) brand.textContent = state.title;
@@ -1401,6 +1412,7 @@ function showUserAccess(name) {
     <label class="field"><span>${add ? 'Password' : 'New password (leave empty to keep the current one)'}</span><input data-bind="usr.password" type="password" autocomplete="new-password" ${add ? 'required' : ''}><div class="hint">At least 10 characters.</div></label>
     <label class="field"><span>Role</span><select data-bind="usr.role" id="usr-role">${(state.roles || []).map((r) => `<option value="${r.id}" ${r.id === store.usr.role ? 'selected' : ''}>${esc(r.label)} - ${esc(r.description)}</option>`).join('')}</select></label>
     <div id="usr-scope">
+      <h3>Services this user can use</h3>${Object.entries(SERVICE_LABELS).map(([key, label]) => `<div class="line-item"><label><input type="checkbox" data-scope="services" value="${key}" ${!user || (user.services || []).includes(key) ? 'checked' : ''}> ${label}</label></div>`).join('')}
       <h3>Regions this user can reach</h3>${picker('regions', state.regions || [], user ? user.regions : [])}
       <h3>Tenants this user can reach</h3>${picker('tenants', state.tenants || [], user ? user.tenants : [])}
     </div>
@@ -2391,7 +2403,8 @@ document.addEventListener('click', async (event) => {
   if (act.startsWith('hw-') || act.startsWith('fw-')) { hwAction(act, el); return; }      // the Hardware section has its own file, hardware.js
   if (act.startsWith('al-') || act.startsWith('ar-')) { alAction(act, el); return; }
   if (act.startsWith('topo-')) { topoAction(act, el); return; }
-  if (act.startsWith('rmap-')) { rmapAction(act, el); return; }      // the world map of regions: regionmap.js      // the network map: topology.js      // alerts, notifications and the archive: monitoring.js
+  if (act.startsWith('rmap-')) { rmapAction(act, el); return; }
+  if (act.startsWith('su-')) { signupAction(act, el); return; }      // sign-up and Sign-up requests: signup.js      // the world map of regions: regionmap.js      // the network map: topology.js      // alerts, notifications and the archive: monitoring.js
   const form = store.form;
   switch (act) {
     case 'close': closeDrawer(); break;
@@ -2823,7 +2836,7 @@ document.addEventListener('submit', async (event) => {
     syncInputs();
     const name = event.target.dataset.name;
     const ticked = (kind) => [...document.querySelectorAll(`[data-scope="${kind}"]:checked`)].map((box) => box.value);
-    const body = { username: store.usr.username, password: store.usr.password || null, role: store.usr.role, regions: ticked('regions'), tenants: ticked('tenants') };
+    const body = { username: store.usr.username, password: store.usr.password || null, role: store.usr.role, regions: ticked('regions'), tenants: ticked('tenants'), services: ticked('services') };
     try {
       if (name) await api('/users/' + encodeURIComponent(name), { method: 'PUT', body });
       else await api('/users', { method: 'POST', body });
@@ -2853,10 +2866,12 @@ document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && 
 function route() {
   if (store.form && $('#launch-root')) syncInputs();      // leaving the launch page: remember what was typed, it is there again on return
   const view = location.hash.slice(1);
-  state.view = ['dashboard', 'instances', 'images', 'nodes', 'topology', 'networks', 'groups', 'directories', 'hardware', 'firmware', 'alerts', 'archive', 'regions', 'tenants', 'users', 'roles', 'keys', 'scripts', 'storage', 'security', 'portalkey', 'activity', 'branding', 'launch'].includes(view) ? view : 'dashboard';
+  state.view = ['dashboard', 'instances', 'images', 'nodes', 'topology', 'networks', 'groups', 'directories', 'hardware', 'firmware', 'alerts', 'archive', 'regions', 'tenants', 'users', 'signups', 'roles', 'keys', 'scripts', 'storage', 'security', 'portalkey', 'activity', 'branding', 'launch'].includes(view) ? view : 'dashboard';
   const needs = { images: 'instances.create', networks: 'instances.create', groups: 'instances.modify', directories: 'infra.manage', hardware: 'hardware.view', firmware: 'hardware.view', alerts: 'monitoring.manage', archive: 'monitoring.manage', nodes: 'infra.manage', topology: 'infra.manage', regions: 'infra.manage',
-    tenants: 'access.manage', users: 'access.manage', roles: 'access.manage', keys: 'instances.create', scripts: 'instances.create', storage: 'infra.manage', security: 'access.manage', portalkey: 'access.manage', activity: 'access.manage', branding: 'access.manage', launch: 'instances.create' }[state.view];
+    tenants: 'access.manage', users: 'access.manage', signups: 'access.manage', roles: 'access.manage', keys: 'instances.create', scripts: 'instances.create', storage: 'infra.manage', security: 'access.manage', portalkey: 'access.manage', activity: 'access.manage', branding: 'access.manage', launch: 'instances.create' }[state.view];
   if (state.me && needs && !can(needs)) state.view = 'dashboard';        // pages this role cannot use
+  const kvmOnly = ['instances', 'images', 'networks', 'directories', 'nodes', 'storage', 'scripts', 'launch'];
+  if (state.me && kvmOnly.includes(state.view) && !hasService('kvm')) state.view = 'dashboard';      // an account without KVM
   render();
   loadView();
   if (state.view === 'launch' && !store.form) openLaunch();
@@ -2878,6 +2893,7 @@ function loadView() {
   if (view === 'topology') { topo.sig = ''; rmap.sig = ''; return loadTopology(); }
   if (view === 'nodes') return Promise.all([loadNetworks(), can('hardware.view') ? loadHardware() : null]).then(again);
   if (view === 'users') return loadUsers();
+  if (view === 'signups') return Promise.all([loadSignups(), state.roles ? null : loadRoles()]);
   if (view === 'dashboard') return Promise.all([loadKeys(), loadGroups(), loadPools()]).then(again);
   if (view === 'roles') return loadRoles();
   if (view === 'keys') return loadKeys().then(again);

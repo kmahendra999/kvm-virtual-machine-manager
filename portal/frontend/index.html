@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>KVM Virtual Machine Manager</title>
+  <title>VM Manager</title>
   <link rel="icon" href="logo.png" type="image/png">
   <link rel="stylesheet" href="style.css">
 </head>
@@ -13,7 +13,7 @@
       <button type="button" class="menu-toggle" id="menu-toggle" aria-label="Menu" aria-controls="sidebar" aria-expanded="false">
         <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M4 6.5h16M4 12h16M4 17.5h16"/></svg>
       </button>
-      <a class="brand" href="#dashboard"><img class="logo" src="logo.png" alt=""><span>KVM Virtual Machine Manager</span></a>
+      <a class="brand" href="#dashboard"><img class="logo" src="logo.png" alt=""><span>VM Manager</span></a>
     </div>
     <div class="strip-right">
       <label class="region-pick"><span>Region</span><select id="region-select" aria-label="Region"></select></label>
@@ -35,26 +35,27 @@
         <a href="#alerts" data-view="alerts" data-perm="monitoring.manage">Alerts and notifications</a>
         <a href="#archive" data-view="archive" data-perm="monitoring.manage">Archive to S3</a>
       </div>
-      <div class="nav-group"><a href="#dashboard" data-view="dashboard">KVM dashboard</a></div>
+      <div class="nav-group"><a href="#dashboard" data-view="dashboard">Dashboard</a></div>
       <div class="nav-group"><h4>Instances</h4>
-        <a href="#instances" data-view="instances">Instances</a>
-        <a href="#images" data-view="images" data-perm="instances.create">Images</a>
-        <a href="#scripts" data-view="scripts" data-perm="instances.create">Startup scripts</a>
+        <a href="#instances" data-view="instances" data-perm="instances.view" data-service="kvm">Instances</a>
+        <a href="#images" data-view="images" data-perm="instances.create" data-service="kvm">Images</a>
+        <a href="#scripts" data-view="scripts" data-perm="instances.create" data-service="kvm">Startup scripts</a>
       </div>
       <div class="nav-group"><h4>Network and security</h4>
-        <a href="#networks" data-view="networks" data-perm="instances.create">Networks and IP pools</a>
+        <a href="#networks" data-view="networks" data-perm="instances.create" data-service="kvm">Networks and IP pools</a>
         <a href="#groups" data-view="groups" data-perm="instances.modify">Firewall groups</a>
         <a href="#keys" data-view="keys" data-perm="instances.create">Key pairs</a>
-        <a href="#directories" data-view="directories" data-perm="infra.manage">Active Directory</a>
+        <a href="#directories" data-view="directories" data-perm="infra.manage" data-service="kvm">Active Directory</a>
       </div>
       <div class="nav-group"><h4>Infrastructure</h4>
-        <a href="#nodes" data-view="nodes" data-perm="infra.manage">Nodes</a>
-        <a href="#storage" data-view="storage" data-perm="infra.manage">Storage</a>
+        <a href="#nodes" data-view="nodes" data-perm="infra.manage" data-service="kvm">Nodes</a>
+        <a href="#storage" data-view="storage" data-perm="infra.manage" data-service="kvm">Storage</a>
         <a href="#regions" data-view="regions" data-perm="infra.manage">Regions</a>
       </div>
       <div class="nav-group"><h4>Access</h4>
         <a href="#tenants" data-view="tenants" data-perm="access.manage">Tenants</a>
         <a href="#users" data-view="users" data-perm="access.manage">Users and access</a>
+        <a href="#signups" data-view="signups" data-perm="access.manage">Sign-up requests</a>
         <a href="#roles" data-view="roles" data-perm="access.manage">Roles</a>
       </div>
       <div class="nav-group"><h4>Administration</h4>
@@ -84,7 +85,7 @@
 <script src="monitoring.js"></script>
 <script src="topology.js"></script>
 <script src="world.js"></script>
-<script src="regionmap.js"></script>
+<script src="regionmap.js"></script><script src="signup.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -166,7 +166,7 @@ function topoSvg(model) {
   // The portal at the top, reaching every node over SSH.
   const px = width / 2 - 110;
   parts.push(`<g class="topo-el" data-id="portal"><rect x="${px}" y="${T.portalY}" width="220" height="${T.portalH}" rx="8" class="topo-portal"/>
-    <text x="${width / 2}" y="${T.portalY + 20}" class="topo-title" text-anchor="middle">KVM portal</text>
+    <text x="${width / 2}" y="${T.portalY + 20}" class="topo-title" text-anchor="middle">VM Manager portal</text>
     <text x="${width / 2}" y="${T.portalY + 36}" class="topo-sub" text-anchor="middle">manages the nodes over SSH</text></g>`);
   info.portal = { kind: 'portal' };
 
@@ -378,7 +378,7 @@ function topoInfo(id) {
     return `${head(esc(it.lane.name))}<p class="muted">${esc(topoLaneKind(it.lane))} on ${esc(it.col.node.name)}</p>
       <h4>Instances on it</h4>${vmList(vms, (v) => v.nics.filter((nic) => topoOnLane(nic, it.lane)).flatMap((nic) => nic.ips).join(', '))}`;
   }
-  return `${head('KVM portal')}<p class="muted">Reaches ${state.nodes.length} node${state.nodes.length === 1 ? '' : 's'} over SSH.</p>`;
+  return `${head('VM Manager portal')}<p class="muted">Reaches ${state.nodes.length} node${state.nodes.length === 1 ? '' : 's'} over SSH.</p>`;
 }
 
 function topoApplyZoom() {

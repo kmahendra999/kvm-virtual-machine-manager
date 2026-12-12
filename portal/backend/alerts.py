@@ -113,25 +113,37 @@ def send(channel: dict, event: dict):
     elif kind == "webhook":
         post_json(channel["url"], {key: event[key] for key in ("state", "severity", "rule", "subject", "message", "time")} | {"source": "kvm-portal"})
     elif kind == "email":
-        smtp = channel["smtp"]
-        message = EmailMessage()
-        message["Subject"], message["From"], message["To"] = f"[KVM portal] {headline}", smtp["sender"], ", ".join(smtp["to"])
-        message.set_content(text)
-        try:
-            if smtp["security"] == "ssl":
-                server = smtplib.SMTP_SSL(smtp["host"], smtp["port"], timeout=20, context=ssl.create_default_context())
-            else:
-                server = smtplib.SMTP(smtp["host"], smtp["port"], timeout=20)
-            with server:
-                if smtp["security"] == "starttls":
-                    server.starttls(context=ssl.create_default_context())
-                if smtp.get("user"):
-                    server.login(smtp["user"], smtp.get("password") or "")
-                server.send_message(message)
-        except (smtplib.SMTPException, OSError) as exc:
-            raise RuntimeError(f"the mail server refused or cannot be reached ({str(exc)[:160]})")
+        smtp_send(channel["smtp"], channel["smtp"]["to"], f"[{core.portal_title()}] {headline}", text)
     else:
         raise RuntimeError("unknown kind of channel")
+
+
+def smtp_send(smtp: dict, to: list, subject: str, text: str):
+    """Sends one plain-text mail through an e-mail channel's mail server. Raises RuntimeError when it cannot."""
+    message = EmailMessage()
+    message["Subject"], message["From"], message["To"] = subject, smtp["sender"], ", ".join(to)
+    message.set_content(text)
+    try:
+        if smtp["security"] == "ssl":
+            server = smtplib.SMTP_SSL(smtp["host"], smtp["port"], timeout=20, context=ssl.create_default_context())
+        else:
+            server = smtplib.SMTP(smtp["host"], smtp["port"], timeout=20)
+        with server:
+            if smtp["security"] == "starttls":
+                server.starttls(context=ssl.create_default_context())
+            if smtp.get("user"):
+                server.login(smtp["user"], smtp.get("password") or "")
+            server.send_message(message)
+    except (smtplib.SMTPException, OSError) as exc:
+        raise RuntimeError(f"the mail server refused or cannot be reached ({str(exc)[:160]})")
+
+
+def mail_channel() -> Optional[dict]:
+    """The mail server settings of the first e-mail channel that is switched on, or None."""
+    for channel in load_config()["channels"].values():
+        if channel.get("kind") == "email" and channel.get("enabled", True) and channel.get("smtp"):
+            return channel["smtp"]
+    return None
 
 
 def deliver(config: dict, channel_ids: list, event: dict) -> dict:
@@ -344,7 +356,7 @@ def test_channel(cid: str):
     if channel is None:
         raise HTTPException(404, "That channel no longer exists.")
     event = {"state": "alert", "severity": "warning", "rule": "test", "subject": "Test notification", "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-             "message": "This is a test from the KVM portal. If you can read it, this channel works."}
+             "message": "This is a test from the VM Manager portal. If you can read it, this channel works."}
     try:
         send(channel, event)
     except RuntimeError as exc:
