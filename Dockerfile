@@ -1,11 +1,11 @@
-# KVM Virtual Machine Manager: the portal in a container.
+# VM Manager: the portal in a container.
 # The KVM nodes stay ordinary servers; the portal reaches them over SSH.
 # Same base and packages as the systemd install (portal/deploy/install.sh).
 FROM ubuntu:24.04
 
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      python3 python3-libvirt python3-fastapi python3-uvicorn python3-websockets \
+      python3 python3-libvirt python3-fastapi python3-uvicorn python3-websockets python3-yaml \
       novnc spice-html5 openssh-client sshpass ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 

@@ -2,14 +2,17 @@
 // The portal says which kind the instance has; the viewer for it is loaded only then.
 const params = new URLSearchParams(location.search);
 const node = params.get('node'), name = params.get('name');
+const cluster = params.get('cluster'), ns = params.get('ns');      // a VM on Kubernetes
 const status = document.getElementById('status');
 const screen = document.getElementById('screen');
 const unlock = document.getElementById('unlock'), passwordBox = document.getElementById('screen-password');
-document.getElementById('title').textContent = name + ' @ ' + node;
+document.getElementById('title').textContent = name + ' @ ' + (cluster || node);
 document.title = name + ' - console';
 const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
 const base = `/api/vms/${encodeURIComponent(node)}/${encodeURIComponent(name)}`;
-const url = `${scheme}://${location.host}/api/console/${encodeURIComponent(node)}/${encodeURIComponent(name)}`;
+const url = cluster
+  ? `${scheme}://${location.host}/api/k8s/console/${encodeURIComponent(cluster)}/${encodeURIComponent(ns)}/${encodeURIComponent(name)}`
+  : `${scheme}://${location.host}/api/console/${encodeURIComponent(node)}/${encodeURIComponent(name)}`;
 const lost = 'Disconnected (is the instance running, and are you still signed in to the portal?)';
 
 let viewer = null;      // { disconnect(), ctrlAltDel() }
@@ -52,6 +55,10 @@ async function connect() {
   viewer = null;
   status.textContent = 'Connecting...';
   let kind;
+  if (cluster) {         // KubeVirt gives VNC
+    try { viewer = await connectVnc(); } catch (err) { status.textContent = 'The viewer could not be loaded.'; }
+    return;
+  }
   try {
     const res = await fetch(`/api${base.slice(4)}/console-kind`);
     const data = await res.json();

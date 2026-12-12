@@ -27,42 +27,67 @@
   <div class="menu-backdrop" id="menu-backdrop"></div>
   <aside class="sidebar" id="sidebar">
     <nav>
-      <div class="nav-group" data-perm="hardware.view"><h4>Hardware</h4>
-        <a href="#hardware" data-view="hardware" data-perm="hardware.view">Servers</a>
-        <a href="#firmware" data-view="firmware" data-perm="hardware.view">Firmware catalogue</a>
+      <!-- Shared by both services: hardware, monitoring, regions, accounts and administration -->
+      <div class="nav-common">
+        <div class="nav-group" data-group="hardware"><h4>Hardware</h4>
+          <a href="#hardware" data-view="hardware" data-perm="hardware.view">Servers</a>
+          <a href="#firmware" data-view="firmware" data-perm="hardware.view">Firmware catalogue</a>
+        </div>
+        <div class="nav-group" data-group="monitoring"><h4>Monitoring</h4>
+          <a href="#alerts" data-view="alerts" data-perm="monitoring.manage">Alerts and notifications</a>
+          <a href="#archive" data-view="archive" data-perm="monitoring.manage">Archive to S3</a>
+          <a href="#regions" data-view="regions" data-perm="infra.manage">Regions</a>
+        </div>
+        <div class="nav-group" data-group="access"><h4>Access</h4>
+          <a href="#tenants" data-view="tenants" data-perm="access.manage">Tenants</a>
+          <a href="#users" data-view="users" data-perm="access.manage">Users and access</a>
+          <a href="#signups" data-view="signups" data-perm="access.manage">Sign-up requests</a>
+          <a href="#roles" data-view="roles" data-perm="access.manage">Roles</a>
+        </div>
+        <div class="nav-group" data-group="admin"><h4>Administration</h4>
+          <a href="#activity" data-view="activity" data-perm="access.manage">Activity log</a>
+          <a href="#security" data-view="security" data-perm="access.manage">Security check</a>
+          <a href="#portalkey" data-view="portalkey" data-perm="access.manage">Portal SSH key</a>
+          <a href="#branding" data-view="branding" data-perm="access.manage">Logo and title</a>
+        </div>
       </div>
-      <div class="nav-group" data-perm="monitoring.manage"><h4>Hardware monitoring</h4>
-        <a href="#alerts" data-view="alerts" data-perm="monitoring.manage">Alerts and notifications</a>
-        <a href="#archive" data-view="archive" data-perm="monitoring.manage">Archive to S3</a>
+
+      <!-- One service at a time: KVM or Kubernetes -->
+      <div class="svc-switch" id="svc-switch" role="tablist" aria-label="Service">
+        <button type="button" role="tab" data-svc="kvm">KVM</button>
+        <button type="button" role="tab" data-svc="k8s">Kubernetes</button>
       </div>
-      <div class="nav-group"><a href="#dashboard" data-view="dashboard">Dashboard</a></div>
-      <div class="nav-group"><h4>Instances</h4>
-        <a href="#instances" data-view="instances" data-perm="instances.view" data-service="kvm">Instances</a>
-        <a href="#images" data-view="images" data-perm="instances.create" data-service="kvm">Images</a>
-        <a href="#scripts" data-view="scripts" data-perm="instances.create" data-service="kvm">Startup scripts</a>
+
+      <div class="nav-svc" data-svc-menu="kvm">
+        <div class="nav-group"><a href="#dashboard" data-view="dashboard">KVM dashboard</a></div>
+        <div class="nav-group"><h4>Instances</h4>
+          <a href="#instances" data-view="instances" data-perm="instances.view" data-service="kvm">Instances</a>
+          <a href="#images" data-view="images" data-perm="instances.create" data-service="kvm">Images</a>
+          <a href="#scripts" data-view="scripts" data-perm="instances.create" data-service="kvm">Startup scripts</a>
+        </div>
+        <div class="nav-group"><h4>Network and security</h4>
+          <a href="#networks" data-view="networks" data-perm="instances.create" data-service="kvm">Networks and IP pools</a>
+          <a href="#groups" data-view="groups" data-perm="instances.modify" data-service="kvm">Firewall groups</a>
+          <a href="#keys" data-view="keys" data-perm="instances.create" data-service="kvm">Key pairs</a>
+          <a href="#directories" data-view="directories" data-perm="infra.manage" data-service="kvm">Active Directory</a>
+        </div>
+        <div class="nav-group"><h4>Infrastructure</h4>
+          <a href="#nodes" data-view="nodes" data-perm="infra.manage" data-service="kvm">Nodes</a>
+          <a href="#storage" data-view="storage" data-perm="infra.manage" data-service="kvm">Storage</a>
+        </div>
       </div>
-      <div class="nav-group"><h4>Network and security</h4>
-        <a href="#networks" data-view="networks" data-perm="instances.create" data-service="kvm">Networks and IP pools</a>
-        <a href="#groups" data-view="groups" data-perm="instances.modify">Firewall groups</a>
-        <a href="#keys" data-view="keys" data-perm="instances.create">Key pairs</a>
-        <a href="#directories" data-view="directories" data-perm="infra.manage" data-service="kvm">Active Directory</a>
-      </div>
-      <div class="nav-group"><h4>Infrastructure</h4>
-        <a href="#nodes" data-view="nodes" data-perm="infra.manage" data-service="kvm">Nodes</a>
-        <a href="#storage" data-view="storage" data-perm="infra.manage" data-service="kvm">Storage</a>
-        <a href="#regions" data-view="regions" data-perm="infra.manage">Regions</a>
-      </div>
-      <div class="nav-group"><h4>Access</h4>
-        <a href="#tenants" data-view="tenants" data-perm="access.manage">Tenants</a>
-        <a href="#users" data-view="users" data-perm="access.manage">Users and access</a>
-        <a href="#signups" data-view="signups" data-perm="access.manage">Sign-up requests</a>
-        <a href="#roles" data-view="roles" data-perm="access.manage">Roles</a>
-      </div>
-      <div class="nav-group"><h4>Administration</h4>
-        <a href="#activity" data-view="activity" data-perm="access.manage">Activity log</a>
-        <a href="#security" data-view="security" data-perm="access.manage">Security check</a>
-        <a href="#portalkey" data-view="portalkey" data-perm="access.manage">Portal SSH key</a>
-        <a href="#branding" data-view="branding" data-perm="access.manage">Logo and title</a>
+
+      <div class="nav-svc" data-svc-menu="k8s" hidden>
+        <div class="nav-group"><a href="#k8s" data-view="k8s">Kubernetes dashboard</a></div>
+        <div class="nav-group"><h4>Compute</h4>
+          <a href="#k8s-vms" data-view="k8s-vms" data-service="k8s">VMs</a>
+          <a href="#k8s-images" data-view="k8s-images" data-perm="images.manage" data-service="k8s">Images</a>
+          <a href="#groups" data-view="groups" data-perm="instances.modify">Firewall groups</a>
+          <a href="#keys" data-view="keys" data-perm="instances.create">Key pairs</a>
+        </div>
+        <div class="nav-group"><h4>Infrastructure</h4>
+          <a href="#clusters" data-view="clusters" data-perm="infra.manage" data-service="k8s">Clusters</a>
+        </div>
       </div>
     </nav>
     <div class="sidebar-foot" id="summary"></div>
@@ -85,7 +110,7 @@
 <script src="monitoring.js"></script>
 <script src="topology.js"></script>
 <script src="world.js"></script>
-<script src="regionmap.js"></script><script src="signup.js"></script>
+<script src="regionmap.js"></script><script src="signup.js"></script><script src="clusters.js"></script><script src="k8svms.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

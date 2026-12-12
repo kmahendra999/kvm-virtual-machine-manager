@@ -5172,6 +5172,10 @@ import archive  # noqa: E402  (daily export of logs and history to S3-compatible
 app.include_router(archive.router)
 
 import accounts  # noqa: E402  (self sign-up, e-mail verification and approval of new customer accounts)
+import clusters                                   # noqa: E402  Kubernetes clusters (VMs on Kubernetes)
+app.include_router(clusters.router)
+import k8svms                                     # noqa: E402  VMs on Kubernetes for customers
+app.include_router(k8svms.router)
 
 app.include_router(accounts.router)
 

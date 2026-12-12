@@ -309,10 +309,12 @@ async function loadRoles() {
 
 // -------------------------------------------------------------- render ---
 function render() {
+  syncServiceMenu();                   // the menu shows the KVM or the Kubernetes items (clusters.js)
   document.querySelectorAll('.sidebar nav a').forEach((a) => a.classList.toggle('active', a.dataset.view === state.view || (state.view === 'launch' && a.dataset.view === 'instances') || (state.view === 'topology' && a.dataset.view === 'nodes')));
   const running = state.vms.filter((v) => v.state === 'running').length;
   $('#summary').innerHTML = state.offline
     ? '<span class="badge offline">Portal unreachable</span>'
+    : currentService() === 'k8s' ? (cl.list ? `${cl.list.length} cluster${cl.list.length === 1 ? '' : 's'}<br>${cl.list.reduce((t, c) => t + (c.vms_running || 0), 0)} VMs running` : 'Kubernetes')
     : `${running} running / ${state.vms.length} instances<br>${state.nodes.filter((n) => n.online).length} of ${state.nodes.length} nodes online`;
   const account = state.user ? `<span><strong>${esc(state.user)}</strong><br>${esc(state.me ? state.me.role_label : '')}</span><button class="small" data-act="logout">Sign out</button>` : '';
   if ($('#account').dataset.html !== account) { $('#account').innerHTML = account; $('#account').dataset.html = account; }
@@ -337,19 +339,19 @@ function render() {
   });
   renderJobs();
   const views = { dashboard: renderDashboard, instances: renderInstances, images: renderImages, nodes: renderNodes, topology: renderTopology, networks: renderNetworks,
-    groups: renderGroups, directories: renderDirectories, hardware: renderHardware, firmware: renderFirmware, alerts: renderAlerts, archive: renderArchive, regions: renderRegions, tenants: renderTenants, users: renderUsers, signups: renderSignups, roles: renderRoles, keys: renderKeys, scripts: renderScripts, storage: renderStorage, security: renderSecurity, portalkey: renderPortalKey, activity: renderActivity, branding: renderBranding, launch: renderLaunch };
+    groups: renderGroups, directories: renderDirectories, hardware: renderHardware, firmware: renderFirmware, alerts: renderAlerts, archive: renderArchive, regions: renderRegions, tenants: renderTenants, users: renderUsers, signups: renderSignups, k8s: renderK8sDashboard, clusters: renderClusters, 'k8s-vms': renderK8sVms, 'k8s-images': renderK8sImages, roles: renderRoles, keys: renderKeys, scripts: renderScripts, storage: renderStorage, security: renderSecurity, portalkey: renderPortalKey, activity: renderActivity, branding: renderBranding, launch: renderLaunch };
   views[state.view]();
   if (!['launch', 'dashboard'].includes(state.view)) $('#view-actions').insertAdjacentHTML('afterbegin', '<button data-act="page-refresh" title="Fetch this page\'s data again">&#8635; Refresh</button>');
 }
 
 function renderDashboard() {
-  $('#view-title').textContent = 'Dashboard';
+  $('#view-title').textContent = 'KVM dashboard';
   $('#view-actions').innerHTML = hasService('kvm') ? '<button class="primary" data-act="launch">Launch instance</button>' : '';
   if (!state.loaded) { $('#view').innerHTML = '<div class="panel empty">Loading...</div>'; return; }
   if (!hasService('kvm')) {           // an account given only VMs on Kubernetes
     $('#view').innerHTML = `<div class="panel su-welcome"><h2>Welcome${state.me && state.me.user ? ', ' + esc(state.me.user) : ''}</h2>
       <p>Your account can use: <strong>${esc((state.me.services || []).map((x) => SERVICE_LABELS[x] || x).join(', ') || 'no service yet')}</strong>.</p>
-      <p class="muted">VMs on Kubernetes are being added to the portal. You will be able to launch machines here as soon as the clusters of your regions are ready.</p></div>`;
+      <p><a class="button primary" href="#k8s-vms">Open VMs on Kubernetes</a></p></div>`;
     return;
   }
   const online = state.nodes.filter((n) => n.online);
@@ -2408,7 +2410,9 @@ document.addEventListener('click', async (event) => {
   if (act.startsWith('al-') || act.startsWith('ar-')) { alAction(act, el); return; }
   if (act.startsWith('topo-')) { topoAction(act, el); return; }
   if (act.startsWith('rmap-')) { rmapAction(act, el); return; }
-  if (act.startsWith('su-')) { signupAction(act, el); return; }      // sign-up and Sign-up requests: signup.js      // the world map of regions: regionmap.js      // the network map: topology.js      // alerts, notifications and the archive: monitoring.js
+  if (act.startsWith('su-')) { signupAction(act, el); return; }
+  if (act.startsWith('kv-')) { k8sVmAction(act, el); return; }      // VMs on Kubernetes: k8svms.js
+  if (act.startsWith('cl-')) { clusterAction(act, el); return; }      // Kubernetes clusters: clusters.js      // sign-up and Sign-up requests: signup.js      // the world map of regions: regionmap.js      // the network map: topology.js      // alerts, notifications and the archive: monitoring.js
   const form = store.form;
   switch (act) {
     case 'close': closeDrawer(); break;
@@ -2873,12 +2877,13 @@ document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && 
 function route() {
   if (store.form && $('#launch-root')) syncInputs();      // leaving the launch page: remember what was typed, it is there again on return
   const view = location.hash.slice(1);
-  state.view = ['dashboard', 'instances', 'images', 'nodes', 'topology', 'networks', 'groups', 'directories', 'hardware', 'firmware', 'alerts', 'archive', 'regions', 'tenants', 'users', 'signups', 'roles', 'keys', 'scripts', 'storage', 'security', 'portalkey', 'activity', 'branding', 'launch'].includes(view) ? view : 'dashboard';
+  state.view = ['dashboard', 'instances', 'images', 'nodes', 'topology', 'networks', 'groups', 'directories', 'hardware', 'firmware', 'alerts', 'archive', 'regions', 'tenants', 'users', 'signups', 'roles', 'keys', 'scripts', 'storage', 'security', 'portalkey', 'activity', 'branding', 'launch', 'k8s', 'clusters', 'k8s-vms', 'k8s-images'].includes(view) ? view : (state.me && currentService() === 'k8s' ? 'k8s' : 'dashboard');
   const needs = { images: 'instances.create', networks: 'instances.create', groups: 'instances.modify', directories: 'infra.manage', hardware: 'hardware.view', firmware: 'hardware.view', alerts: 'monitoring.manage', archive: 'monitoring.manage', nodes: 'infra.manage', topology: 'infra.manage', regions: 'infra.manage',
-    tenants: 'access.manage', users: 'access.manage', signups: 'access.manage', roles: 'access.manage', keys: 'instances.create', scripts: 'instances.create', storage: 'infra.manage', security: 'access.manage', portalkey: 'access.manage', activity: 'access.manage', branding: 'access.manage', launch: 'instances.create' }[state.view];
+    tenants: 'access.manage', users: 'access.manage', signups: 'access.manage', roles: 'access.manage', clusters: 'infra.manage', 'k8s-vms': 'instances.view', 'k8s-images': 'images.manage', keys: 'instances.create', scripts: 'instances.create', storage: 'infra.manage', security: 'access.manage', portalkey: 'access.manage', activity: 'access.manage', branding: 'access.manage', launch: 'instances.create' }[state.view];
   if (state.me && needs && !can(needs)) state.view = 'dashboard';        // pages this role cannot use
   const kvmOnly = ['instances', 'images', 'networks', 'directories', 'nodes', 'storage', 'scripts', 'launch'];
-  if (state.me && kvmOnly.includes(state.view) && !hasService('kvm')) state.view = 'dashboard';      // an account without KVM
+  if (state.me && (kvmOnly.includes(state.view) || state.view === 'dashboard') && !hasService('kvm')) state.view = 'k8s';      // an account without KVM
+  if (state.me && K8S_VIEWS.includes(state.view) && !hasService('k8s')) state.view = 'dashboard';
   render();
   loadView();
   if (state.view === 'launch' && !store.form) openLaunch();
@@ -2901,6 +2906,8 @@ function loadView() {
   if (view === 'nodes') return Promise.all([loadNetworks(), can('hardware.view') ? loadHardware() : null]).then(again);
   if (view === 'users') return loadUsers();
   if (view === 'signups') return Promise.all([loadSignups(), state.roles ? null : loadRoles()]);
+  if (view === 'k8s-vms' || view === 'k8s-images') return loadK8sVms();
+  if (view === 'k8s' || view === 'clusters') return cl.sel && view === 'clusters' ? loadCluster() : loadClusters();
   if (view === 'dashboard') return Promise.all([loadKeys(), loadGroups(), loadPools()]).then(again);
   if (view === 'roles') return loadRoles();
   if (view === 'keys') return loadKeys().then(again);

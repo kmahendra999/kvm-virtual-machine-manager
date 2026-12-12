@@ -1,6 +1,6 @@
 # Platform plan: KVM and Kubernetes VMs in one portal
 
-Status: proposal, 2026-12-12. Nothing in this document is built yet.
+Status: 2026-12-12. Phases 1, 2, 3, 5 and 7 are built and tested; see the status under section 4.
 
 ## 1. What we are building
 
@@ -137,6 +137,20 @@ administrators only for the powerful parts; every action is written to the activ
 Status (2026-12-12): phase 1 is built (sign-up, approval, services per account). Phase 0's move to SQLite is
 deferred; accounts and sign-ups still use the JSON files the rest of the portal uses. The product is now
 called **VM Manager**. Parts of phase 7 come together with phase 2, so the cluster pages are useful at once.
+
+Status (2026-12-12, later): built and tested on a real test cluster (mumbai-k8s-1: 3 masters and 1 worker made
+by the portal on kvm-node1, RKE2 v1.37, KubeVirt v1.10, CDI v1.67, Longhorn v1.13):
+- The menu shows one service at a time (KVM or Kubernetes) under the shared items (hardware, alerts, access).
+- Clusters: build over SSH (through a jump host when the servers sit on a private network, with an API address
+  for a load balancer), register an existing cluster, add servers, cordon/drain, upgrades of Kubernetes (node by
+  node, newer versions only), KubeVirt, CDI and Longhorn. Superadmins get a resource browser with YAML and logs,
+  Apply YAML, and a console that runs commands as root on a chosen server. VMs run on workers only when the
+  cluster has workers, so masters keep their room for the control plane.
+- VMs on Kubernetes for customers: sizes, image catalogue (CDI imports; adding images is superadmin-only),
+  key pairs and a generated password through cloud-init, SSH through a NodePort, VNC console in the browser,
+  start, stop, restart, delete, firewall groups as NetworkPolicies, one namespace per tenant with an isolation
+  policy (other tenants' pods cannot reach in), quotas checked under the launch lock.
+- Not yet: Multus VLANs, volumes and snapshots, live migration, usage metering (phases 4 and 6).
 
 Each phase is tested on a throwaway copy of the portal before it goes live, as today.
 
